@@ -21,7 +21,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install "pyinstaller>=6.11" "segno>=1.6" certifi
-      - run: pyinstaller --onefile --windowed --name Mirage --add-data "remote_access.sh;." window.py
+      - run: pyinstaller --onefile --windowed --name Mirage --icon Mirage.ico --add-data "remote_access.sh;." --add-data "icon.png;." window.py
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -34,7 +34,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install "pyinstaller>=6.11" "segno>=1.6" certifi
-      - run: pyinstaller --windowed --name Mirage --add-data "remote_access.sh:." window.py
+      - run: pyinstaller --windowed --name Mirage --icon Mirage.icns --add-data "remote_access.sh:." --add-data "icon.png:." window.py
       - run: hdiutil create -volname Mirage -srcfolder dist/Mirage.app -ov -format UDZO Mirage.dmg
       - uses: actions/upload-artifact@v4
         with:

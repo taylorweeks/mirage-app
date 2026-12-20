@@ -272,6 +272,11 @@ def answering() -> bool:
         return False
 
 
+def bundled(name: str) -> Path:
+    """A file built into the app (PyInstaller unpacks them beside it), or beside this file when run from source."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / name
+
+
 def setup_script() -> str:
     """The server's setup script (scripts/remote_access.sh), as built into this app."""
     here = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))

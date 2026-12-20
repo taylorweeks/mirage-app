@@ -5,6 +5,7 @@ What it does is in mirage_app.py. PyInstaller builds this file into Mirage.exe a
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import queue
 import re
@@ -26,6 +27,7 @@ from mirage_app import (
     Saved,
     answering,
     base,
+    bundled,
     call,
     install,
     private_file,
@@ -40,6 +42,9 @@ class App:
         self.saved = Saved()
         self.root = tk.Tk()
         self.root.title(APP)
+        with contextlib.suppress(tk.TclError, OSError):  # (the window's icon: the app's own on Windows and Mac too)
+            self.icon = tk.PhotoImage(file=str(bundled("icon.png")))
+            self.root.iconphoto(True, self.icon)
         self.root.geometry("520x560")
         self.root.minsize(420, 420)
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
