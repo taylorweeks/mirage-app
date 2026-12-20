@@ -12,6 +12,7 @@ Only the standard library, plus segno for the QR code shown after setting a serv
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import platform
@@ -129,6 +130,11 @@ def call(url: str, body: dict[str, Any] | None = None, session: str = "", timeou
         raise (Refused if exc.code in (401, 403) else ValueError)(said) from None
     except urllib.error.URLError as exc:
         raise ConnectionError(f"Couldn't reach your server ({exc.reason}): check your internet connection") from None
+    except (OSError, http.client.HTTPException) as exc:  # (no answer in time, or the connection dropped mid-answer)
+        raise ConnectionError(
+            "Your server didn't answer. If this keeps happening, restart it: in the AWS console, "
+            "EC2, Instances, select it, Instance state, Reboot."
+        ) from exc
 
 
 def download(url: str, dest: Path, session: str = "") -> None:

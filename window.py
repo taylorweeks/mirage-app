@@ -107,6 +107,8 @@ class App:
             except (ValueError, ConnectionError) as exc:
                 why = "Type the 6-digit code from your authenticator app" if str(exc) == "code needed" else str(exc)
                 self.events.put(("sign-in-failed", (key, why)))
+            except Exception as exc:  # noqa: BLE001 (never left saying "Signing in…")
+                self.events.put(("sign-in-failed", (key, f"Couldn't sign in: {exc}")))
 
         threading.Thread(target=work, daemon=True).start()
 
