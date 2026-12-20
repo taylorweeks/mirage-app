@@ -1,4 +1,5 @@
-"""The Mirage app: one file to download (Mirage.exe on Windows, Mirage.dmg on a Mac) and one key to paste.
+"""The Mirage Strategies app: one file to download (Mirage-Strategies.exe on Windows, Mirage-Strategies.dmg on a
+Mac) and one key to paste.
 
 It holds no Mirage code. Signed in with a person's key (made on the server's Settings > People: mirage/hub.py), it
 downloads Mirage from that server, installs it with its own Python (uv), starts it and opens it in the browser, and
@@ -29,7 +30,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-APP = "Mirage"
+APP = "Mirage Strategies"  # its name, as shown
+FOLDER = "Mirage"  # its folder on this computer (kept: an update leaves what's installed where it was)
 PORT = 8765  # Mirage's dashboard, on this computer only
 RESTART_CODE = 75  # Mirage ends with this to be updated and started again (mirage/update.py)
 KEY_PREFIX = "mirage1."
@@ -59,7 +61,7 @@ def base() -> Path:
         root = Path.home() / "Library" / "Application Support"
     else:
         root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-    path = root / APP
+    path = root / FOLDER
     path.mkdir(parents=True, exist_ok=True)
     return path
 

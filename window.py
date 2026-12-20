@@ -1,5 +1,5 @@
 """The Mirage app's window (tkinter): sign in with a key, then Mirage runs; admins can also set a server up here.
-What it does is in mirage_app.py. PyInstaller builds this file into Mirage.exe and Mirage.dmg
+What it does is in mirage_app.py. PyInstaller builds this file into Mirage-Strategies.exe and Mirage-Strategies.dmg
 (.github/workflows/launcher.yml)."""
 
 from __future__ import annotations

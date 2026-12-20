@@ -1,5 +1,5 @@
-# Builds Mirage.exe (Windows) and Mirage.dmg (Mac, Apple silicon) and publishes them as the "latest" release, whose
-# files are then at releases/latest/download/Mirage.exe and .../Mirage.dmg. Runs on each push to main, or by hand.
+# Builds Mirage-Strategies.exe (Windows) and Mirage-Strategies.dmg (Mac, Apple silicon) and publishes them as the "latest" release, whose
+# files are then at releases/latest/download/Mirage-Strategies.exe and .../Mirage-Strategies.dmg. Runs on each push to main, or by hand.
 # (This is the app's public repository: it holds only the app, never Mirage itself, which the app downloads from
 # your server once a key is entered.)
 name: Build Mirage
@@ -21,11 +21,11 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install "pyinstaller>=6.11" "segno>=1.6" certifi
-      - run: pyinstaller --onefile --windowed --name Mirage --icon Mirage.ico --add-data "remote_access.sh;." --add-data "icon.png;." window.py
+      - run: pyinstaller --onefile --windowed --name Mirage-Strategies --icon Mirage.ico --add-data "remote_access.sh;." --add-data "icon.png;." window.py
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/Mirage.exe
+          path: dist/Mirage-Strategies.exe
   mac:
     runs-on: macos-latest
     steps:
@@ -34,12 +34,12 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install "pyinstaller>=6.11" "segno>=1.6" certifi
-      - run: pyinstaller --windowed --name Mirage --icon Mirage.icns --add-data "remote_access.sh:." --add-data "icon.png:." window.py
-      - run: hdiutil create -volname Mirage -srcfolder dist/Mirage.app -ov -format UDZO Mirage.dmg
+      - run: pyinstaller --windowed --name "Mirage Strategies" --icon Mirage.icns --add-data "remote_access.sh:." --add-data "icon.png:." window.py
+      - run: hdiutil create -volname "Mirage Strategies" -srcfolder "dist/Mirage Strategies.app" -ov -format UDZO Mirage-Strategies.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: mac
-          path: Mirage.dmg
+          path: Mirage-Strategies.dmg
   release:
     needs: [windows, mac]
     runs-on: ubuntu-latest
@@ -50,5 +50,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest windows/Mirage.exe mac/Mirage.dmg --title "Mirage" --target "$GITHUB_SHA" \
-            --notes "Download Mirage.exe (Windows) or Mirage.dmg (Mac), open it and paste your key."
+          gh release create latest windows/Mirage-Strategies.exe mac/Mirage-Strategies.dmg --title "Mirage Strategies" --target "$GITHUB_SHA" \
+            --notes "Download Mirage-Strategies.exe (Windows) or Mirage-Strategies.dmg (Mac), open it and paste your key."

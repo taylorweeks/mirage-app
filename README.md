@@ -1,11 +1,11 @@
-# Mirage
+# Mirage Strategies
 
 Download, open, paste your key. That's all.
 
 | Computer | Download |
 |---|---|
-| Windows | [Mirage.exe](../../releases/latest/download/Mirage.exe) |
-| Mac (Apple silicon) | [Mirage.dmg](../../releases/latest/download/Mirage.dmg) |
+| Windows | [Mirage-Strategies.exe](../../releases/latest/download/Mirage-Strategies.exe) |
+| Mac (Apple silicon) | [Mirage-Strategies.dmg](../../releases/latest/download/Mirage-Strategies.dmg) |
 
 **First open.** The app isn't signed by Microsoft or Apple yet, so the computer asks once:
 
