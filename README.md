@@ -1,0 +1,23 @@
+# Mirage
+
+Download, open, paste your key. That's all.
+
+| Computer | Download |
+|---|---|
+| Windows | [Mirage.exe](../../releases/latest/download/Mirage.exe) |
+| Mac (Apple silicon) | [Mirage.dmg](../../releases/latest/download/Mirage.dmg) |
+
+**First open.** The app isn't signed by Microsoft or Apple yet, so the computer asks once:
+
+- **Windows:** "Windows protected your PC" → **More info** → **Run anyway**.
+- **Mac:** open the .dmg and drag Mirage to Applications. Open it; when the Mac says it can't check it, go to
+  **System Settings → Privacy & Security**, scroll down, click **Open Anyway**.
+
+**Sign in.** Paste the key your admin gave you. Admins also type the 6-digit code from their authenticator app.
+
+The first start installs Mirage (a few minutes). After that Mirage opens in your browser in seconds, and installs
+each update by itself. Keep the Mirage window open while you use it: closing it stops Mirage.
+
+Admins with a new server: **Set up a server** on the sign-in screen (server address, and the key file AWS gave you).
+
+This repository holds only the app. Mirage itself comes from your server, and only with a key.
