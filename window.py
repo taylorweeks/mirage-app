@@ -36,6 +36,8 @@ from mirage_app import (
     start,
 )
 
+SIGN_IN_SECONDS = 45  # signing in given up on after this long, whatever it's waiting on
+
 
 class App:
     def __init__(self) -> None:
@@ -48,6 +50,7 @@ class App:
         self.root.geometry("520x560")
         self.root.minsize(420, 420)
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.signing: object | None = None  # the sign-in waited on now
         self.mirage: subprocess.Popen[bytes] | None = None
         self.opened = False
         self.frame = ttk.Frame(self.root, padding=24)
@@ -101,21 +104,32 @@ class App:
     def sign_in(self, key: str, code: str, message: ttk.Label, button: ttk.Button) -> None:
         button.state(["disabled"])
         message.configure(text="Signing in…", foreground="#666")
+        attempt = object()
+        self.signing = attempt  # (an answer to an attempt given up on is ignored)
+
+        def answer(kind: str, value: Any) -> None:
+            if self.signing is attempt:
+                self.signing = None
+                self.events.put((kind, value))
 
         def work() -> None:
             try:
                 hub, _ = read_key(key)
                 found = call(f"{hub}/hub/sign-in", {"key": "".join(key.split()), "code": "".join(code.split())})
-                self.saved.set(key="".join(key.split()), hub=hub, session=found["session"], name=found["name"],
-                               role=found["role"], expires=found["expires"])  # fmt: skip
-                self.events.put(("signed-in", None))
+                if self.signing is attempt:
+                    self.saved.set(key="".join(key.split()), hub=hub, session=found["session"], name=found["name"],
+                                   role=found["role"], expires=found["expires"])  # fmt: skip
+                answer("signed-in", None)
             except (ValueError, ConnectionError) as exc:
                 why = "Type the 6-digit code from your authenticator app" if str(exc) == "code needed" else str(exc)
-                self.events.put(("sign-in-failed", (key, why)))
+                answer("sign-in-failed", (key, why))
             except Exception as exc:  # noqa: BLE001 (never left saying "Signing in…")
-                self.events.put(("sign-in-failed", (key, f"Couldn't sign in: {exc}")))
+                answer("sign-in-failed", (key, f"Couldn't sign in: {exc}"))
 
         threading.Thread(target=work, daemon=True).start()
+        # never left saying "Signing in…": finding the server's address isn't bound by the request's own timeout
+        self.root.after(SIGN_IN_SECONDS * 1000, lambda: answer("sign-in-failed", (key, "Your server didn't answer: "
+                        "check your internet connection and sign in again")))  # fmt: skip
 
     def running_screen(self) -> None:
         self.clear()
