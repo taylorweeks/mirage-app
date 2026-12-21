@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mirage Strategies</title>
+<!-- The app's own screens (window.py): signing in, Mirage starting or stopped, and setting a server up. Mirage itself
+     then opens in this same window. Each screen is drawn from the app's state (window.pywebview.api.poll). -->
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f5f5f6, #0a0a0b);
+    --panel: light-dark(#ffffff, #131315);
+    --raised: light-dark(#efeff1, #1b1b1e);
+    --text: light-dark(#0b0b0c, #f4f4f5);
+    --muted: light-dark(#6b6b73, #9b9ba3);
+    --line: light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.08));
+    --line-strong: light-dark(rgba(0, 0, 0, 0.18), rgba(255, 255, 255, 0.16));
+    --bad: light-dark(#c0392b, #ff7b6e);
+    --good: light-dark(#157a45, #4cc38a);
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.45; }
+  main { width: min(440px, calc(100vw - 32px)); padding: 32px 0; }
+  .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 28px; font-weight: 600; font-size: 15px; }
+  .brand svg { width: 28px; height: 28px; }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 0 0 4px; }
+  input { width: 100%; font: inherit; color: var(--text); background: var(--raised); border: 1px solid var(--line-strong); border-radius: 8px; padding: 9px 11px; margin-bottom: 14px; }
+  input:focus { outline: 2px solid var(--text); outline-offset: -1px; }
+  input.code { width: 9em; letter-spacing: 0.2em; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button { font: inherit; font-weight: 600; border-radius: 8px; padding: 9px 14px; cursor: pointer; border: 1px solid var(--line-strong); background: var(--raised); color: var(--text); }
+  button.primary { background: var(--text); color: var(--bg); border-color: var(--text); }
+  button.link { background: none; border: 0; padding: 0; color: var(--muted); font-weight: 500; text-decoration: underline; text-underline-offset: 3px; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .error { color: var(--bad); margin: 12px 0 0; }
+  .error:empty, .status:empty { display: none; }
+  h1.alone { margin-bottom: 20px; }
+  .status { margin: 0 0 12px; }
+  .bar { height: 4px; border-radius: 2px; background: var(--raised); overflow: hidden; margin-bottom: 16px; }
+  .bar i { display: block; height: 100%; width: 35%; background: var(--text); border-radius: 2px; animation: go 1.2s ease-in-out infinite; }
+  .bar.done i { width: 100%; animation: none; background: var(--good); }
+  .bar.stopped i { width: 100%; animation: none; background: var(--bad); }
+  @keyframes go { 0% { transform: translateX(-100%); } 100% { transform: translateX(290%); } }
+  details { margin-top: 16px; color: var(--muted); }
+  summary { cursor: pointer; font-size: 12px; }
+  pre { white-space: pre-wrap; word-break: break-word; font-size: 11px; max-height: 220px; overflow: auto; background: var(--raised); border-radius: 8px; padding: 10px; margin: 8px 0 0; }
+  .split { display: grid; grid-template-columns: 1fr 7em; gap: 10px; }
+  .file { color: var(--muted); font-size: 12px; margin: 6px 0 14px; word-break: break-all; }
+  .key { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .qr { display: block; margin: 12px 0; border-radius: 8px; background: #fff; padding: 6px; }
+  .foot { margin-top: 18px; text-align: center; }
+  hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M32 6 60 56H4Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/><path d="M32 30 44 52H20Z" fill="currentColor"/></svg>Mirage Strategies</div>
+  <div id="screen"></div>
+</main>
+<script>
+"use strict";
+const api = () => window.pywebview.api;
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+let seen = -1;
+let view = {};
+let drawn = ""; // the screen drawn: redrawn only when it changes, so what's typed is never lost
+let drawnScreen = "";
+let polling = false;
+
+const SCREENS = {
+  "sign-in": (v) => `
+    <h1 class="alone">Sign in</h1>
+    <form class="card" id="sign-in">
+      <label for="key">Key</label><input id="key" class="key" autocomplete="off" spellcheck="false" value="${esc(v.key)}" autofocus>
+      <label for="code">Code from your authenticator (admins)</label><input id="code" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8">
+      <button class="primary" type="submit"${v.busy ? " disabled" : ""}>${v.busy ? "Signing in…" : "Sign in"}</button>
+      <p class="error" id="error">${esc(v.error)}</p>
+    </form>
+    <p class="foot"><button class="link" type="button" data-do="setup_screen">Set up a server</button></p>`,
+  starting: (v) => `
+    <h1>${esc(v.name ? `Hi, ${v.name.split(" ")[0]}` : "Mirage")}</h1><p class="sub">${esc(v.role === "admin" ? "Admin" : "Researcher")}</p>
+    <div class="card">
+      <p class="status" id="status">${esc(v.status)}</p>
+      <div class="bar ${v.state === "running" ? "done" : v.state === "stopped" ? "stopped" : ""}"><i></i></div>
+      <div class="row">
+        ${v.state === "running" ? '<button class="primary" type="button" data-do="open_mirage">Open Mirage</button><button type="button" data-do="open_browser">Open in browser</button>' : ""}
+        ${v.state === "stopped" ? '<button class="primary" type="button" data-do="start_again">Start again</button>' : ""}
+        <button type="button" data-do="sign_out">Sign out</button>
+      </div>
+      <details id="log"${v.state === "stopped" ? " open" : ""}><summary>Details</summary><pre id="details"></pre></details>
+    </div>`,
+  setup: (v) => `
+    <h1 class="alone">Set up a server</h1>
+    <form class="card" id="setup">
+      <div class="split">
+        <div><label for="host">Address (public IPv4)</label><input id="host" autocomplete="off" spellcheck="false" value="${esc(v.host)}"></div>
+        <div><label for="user">User</label><input id="user" autocomplete="off" spellcheck="false" value="${esc(v.user || "ubuntu")}"></div>
+      </div>
+      <button type="button" data-do="pick_key_file">Choose key file (.pem)</button>
+      <p class="file">${esc(v.pem || "")}</p>
+      <div class="row">
+        <button class="primary" type="submit"${v.busy ? " disabled" : ""}>${v.busy ? "Setting up…" : "Set up"}</button>
+        <button type="button" data-do="sign_in_screen"${v.busy ? " disabled" : ""}>Back</button>
+        ${v.login ? '<button type="button" data-do="tailscale_login">Sign in to Tailscale</button>' : ""}
+      </div>
+      <p class="status" style="margin-top:14px" id="status">${esc(v.status)}</p>
+      <p class="error">${esc(v.error)}</p>
+      <details id="log"><summary>Details</summary><pre id="details"></pre></details>
+    </form>`,
+  "has-admin": () => `
+    <h1 class="alone">This server already has an admin</h1>
+    <div class="card row">
+      <button class="primary" type="button" data-do="sign_in_screen">Sign in</button>
+      <button type="button" data-do="new_admin">New admin key</button>
+    </div>`,
+  "admin-key": (v) => `
+    <h1>Your admin key</h1><p class="sub">Shown once · save it</p>
+    <div class="card">
+      <label for="made">Key</label><input id="made" class="key" readonly value="${esc(v.made_key)}">
+      <button type="button" data-copy="made_key">Copy key</button>
+      ${v.qr ? `<img class="qr" src="${esc(v.qr)}" width="180" height="180" alt="Authenticator code">` : ""}
+      <p class="sub">Authenticator code: <span class="key">${esc(v.made_code)}</span></p>
+      <button class="primary" type="button" data-do="continue_sign_in">Continue</button>
+    </div>`,
+};
+
+function draw(v) {
+  view = v;
+  const shape = JSON.stringify([v.screen, v.busy, v.state, v.error, v.login, v.pem, v.made_key, v.screen === "sign-in" ? "" : v.status]);
+  if (shape !== drawn) {
+    const keep = { key: document.getElementById("key")?.value, code: document.getElementById("code")?.value,
+      host: document.getElementById("host")?.value, user: document.getElementById("user")?.value,
+      open: document.getElementById("log")?.open };
+    const same = v.screen === drawnScreen;
+    document.getElementById("screen").innerHTML = (SCREENS[v.screen] || SCREENS["sign-in"])(v);
+    drawn = shape;
+    drawnScreen = v.screen;
+    for (const id of ["key", "code", "host", "user"]) {
+      const input = document.getElementById(id);
+      if (input && keep[id] != null && same) input.value = keep[id];
+    }
+    if (same && keep.open && document.getElementById("log")) document.getElementById("log").open = true;
+  }
+  const status = document.getElementById("status");
+  if (status && status.textContent !== (v.status || "")) status.textContent = v.status || "";
+  const details = document.getElementById("details");
+  const text = (v.details || []).join("\n");
+  if (details && details.textContent !== text) { details.textContent = text; details.scrollTop = details.scrollHeight; }
+}
+
+async function poll() {
+  try {
+    const got = await api().poll(seen);
+    if (got) { seen = got.version; draw(got.view); }
+  } catch { /* the next poll tries again */ }
+  setTimeout(poll, 250);
+}
+
+document.addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (e.target.id === "sign-in") api().sign_in(document.getElementById("key").value, document.getElementById("code").value);
+  if (e.target.id === "setup") api().setup(document.getElementById("host").value, document.getElementById("user").value);
+});
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-do], button[data-copy]");
+  if (!b) return;
+  if (b.dataset.copy) {
+    api().copy(view[b.dataset.copy]).then(() => { b.textContent = "Copied"; });
+    return;
+  }
+  const extra = b.dataset.do === "setup_screen" || b.dataset.do === "sign_in_screen"
+    ? [document.getElementById("key")?.value ?? view.key ?? ""] : [];
+  api()[b.dataset.do](...extra);
+});
+const begin = () => { if (!polling && window.pywebview?.api?.poll) { polling = true; poll(); } };
+window.addEventListener("pywebviewready", begin);
+begin();
+</script>
+</body>
+</html>

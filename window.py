@@ -1,26 +1,26 @@
-"""The Mirage app's window (tkinter): sign in with a key, then Mirage runs; admins can also set a server up here.
-What it does is in mirage_app.py. PyInstaller builds this file into Mirage-Strategies.exe and Mirage-Strategies.dmg
-(.github/workflows/launcher.yml)."""
+"""The Mirage app: one window that signs you in, starts Mirage, then shows Mirage itself (a web view: Edge's on
+Windows, Safari's on a Mac, nothing to install). Its own screens are launcher.html; what it does is in mirage_app.py.
+PyInstaller builds this file into Mirage-Strategies.exe and Mirage-Strategies.dmg (build.yml)."""
 
 from __future__ import annotations
 
-import base64
 import contextlib
-import io
-import queue
+import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
-import tkinter as tk
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-from typing import Any
+from typing import Any, cast
 
+import webview
 from mirage_app import (
     APP,
+    NO_WINDOW,
     PORT,
     RESTART_CODE,
     Refused,
@@ -30,141 +30,149 @@ from mirage_app import (
     bundled,
     call,
     install,
-    private_file,
     read_key,
     set_up,
     start,
 )
+from webview.menu import Menu, MenuAction, MenuSeparator
 
 SIGN_IN_SECONDS = 45  # signing in given up on after this long, whatever it's waiting on
+DASHBOARD = f"http://127.0.0.1:{PORT}/"
+DETAIL_LINES = 300  # the Details box keeps this many of the latest lines
+CLOSE_WORDS = {"global.quitConfirmation": "Close Mirage? It stops until you open the app again.",
+               "global.quit": "Close"}  # fmt: skip
 
 
 class App:
+    """What the window shows (self.view, drawn by launcher.html), and Mirage started, watched and stopped."""
+
     def __init__(self) -> None:
         self.saved = Saved()
-        self.root = tk.Tk()
-        self.root.title(APP)
-        with contextlib.suppress(tk.TclError, OSError):  # (the window's icon: the app's own on Windows and Mac too)
-            self.icon = tk.PhotoImage(file=str(bundled("icon.png")))
-            self.root.iconphoto(True, self.icon)
-        self.root.geometry("520x560")
-        self.root.minsize(420, 420)
-        self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
-        self.signing: object | None = None  # the sign-in waited on now
+        self.lock = threading.Lock()
+        self.version = 0  # each change to what's shown (launcher.html asks for it only when it moved on)
+        self.view: dict[str, Any] = {}
+        self.details: list[str] = []
+        self.window: Any = None
+        self.on_dashboard = False  # Mirage itself in the window (else the app's own screens)
         self.mirage: subprocess.Popen[bytes] | None = None
         self.showing = 0  # which start of Mirage the window shows now: a stopped one's news is ignored
         self.ending = threading.Lock()  # (one Mirage at a time: the next starts once the last has ended)
-        self.opened = False
-        self.frame = ttk.Frame(self.root, padding=24)
-        self.frame.pack(fill="both", expand=True)
-        style = ttk.Style()
-        style.configure("Title.TLabel", font=("TkDefaultFont", 18, "bold"))
-        style.configure("Muted.TLabel", foreground="#666")
-        self.root.protocol("WM_DELETE_WINDOW", self.quit)
-        self.root.after(100, self.pump)
+        self.signing: object | None = None  # the sign-in waited on now
+        self.pem = ""  # the server's key file, chosen on Set up a server
+        self.server: tuple[str, str, Path] | None = None
+
+    def begin(self) -> None:
+        """Signed in (a session good for another hour): Mirage started at once; else the sign-in screen."""
         if self.saved.get("session") and self.saved.get("expires", 0) > time.time() + 3600:
-            self.running_screen()
-        elif self.saved.get("key"):
-            self.sign_in_screen(self.saved.get("key"))
+            self.start_mirage()
         else:
-            self.sign_in_screen()
+            self.sign_in_screen(self.saved.get("key"))
 
-    # each screen ---------------------------------------------------------------------------------------------
+    # what's shown ------------------------------------------------------------------------------------------------
 
-    def clear(self) -> None:
-        for child in self.frame.winfo_children():
-            child.destroy()
+    def show(self, **view: Any) -> None:
+        """A screen of launcher.html (view["screen"]) with what it shows."""
+        with self.lock:
+            self.view = view
+            self.version += 1
 
-    def title(self, text: str, sub: str = "") -> None:
-        ttk.Label(self.frame, text=text, style="Title.TLabel").pack(anchor="w")
-        if sub:
-            label = ttk.Label(self.frame, text=sub, style="Muted.TLabel", wraplength=460, justify="left")
-            label.pack(anchor="w", pady=(4, 16))
+    def change(self, **changes: Any) -> None:
+        with self.lock:
+            self.view.update(changes)
+            self.version += 1
 
-    def sign_in_screen(self, key: str = "", why: str = "") -> None:
-        self.clear()
-        self.title("Sign in to Mirage", "Paste the key your admin gave you.")
-        ttk.Label(self.frame, text="Your key").pack(anchor="w")
-        entry = ttk.Entry(self.frame, width=50)
-        entry.insert(0, key)
-        entry.pack(fill="x", pady=(2, 10))
-        code = ttk.Entry(self.frame, width=10)
-        code_label = ttk.Label(self.frame, text="Code from your authenticator app (admins)")
-        code_label.pack(anchor="w")
-        code.pack(anchor="w", pady=(2, 10))
-        message = ttk.Label(self.frame, text=why, foreground="#c33", wraplength=460, justify="left")
-        button = ttk.Button(self.frame, text="Sign in", command=lambda: self.sign_in(entry.get(), code.get(), message,
-                                                                                     button))  # fmt: skip
-        button.pack(anchor="w")
-        message.pack(anchor="w", pady=8)
-        ttk.Separator(self.frame).pack(fill="x", pady=16)
-        ttk.Label(self.frame, text="Admins: no server yet?", style="Muted.TLabel").pack(anchor="w")
-        ttk.Button(self.frame, text="Set up a server", command=self.setup_screen).pack(anchor="w", pady=4)
-        entry.focus_set()
-        self.root.bind("<Return>", lambda _e: button.invoke())
+    def detail(self, line: str) -> None:
+        with self.lock:
+            self.details = [*self.details, *line.splitlines()][-DETAIL_LINES:]
+            self.version += 1
 
-    def sign_in(self, key: str, code: str, message: ttk.Label, button: ttk.Button) -> None:
-        button.state(["disabled"])
-        message.configure(text="Signing in…", foreground="#666")
+    def poll(self, seen: int) -> dict[str, Any] | None:
+        with self.lock:
+            if seen == self.version:
+                return None
+            return {"version": self.version, "view": {**self.view, "details": self.details}}
+
+    def to_launcher(self) -> None:
+        """The app's own screens back in the window (Mirage restarting, stopped, or signed out)."""
+        if self.on_dashboard and self.window is not None:
+            self.on_dashboard = False
+            self.window.load_html(launcher_html())
+
+    def to_dashboard(self) -> None:
+        if self.window is not None:
+            self.on_dashboard = True
+            self.window.load_url(DASHBOARD)
+
+    # signing in --------------------------------------------------------------------------------------------------
+
+    def sign_in_screen(self, key: str = "", error: str = "") -> None:
+        self.to_launcher()
+        self.show(screen="sign-in", key=key, error=error)
+
+    def sign_in(self, key: str, code: str) -> None:
+        key, code = "".join(key.split()), "".join(code.split())
         attempt = object()
         self.signing = attempt  # (an answer to an attempt given up on is ignored)
+        self.show(screen="sign-in", key=key, busy=True)
 
-        def answer(kind: str, value: Any) -> None:
-            if self.signing is attempt:
-                self.signing = None
-                self.events.put((kind, value))
+        def answer(error: str) -> None:
+            if self.signing is not attempt:
+                return
+            self.signing = None
+            if error:
+                self.show(screen="sign-in", key=key, error=error)
+            else:
+                self.start_mirage()
 
         def work() -> None:
             try:
                 hub, _ = read_key(key)
-                found = call(f"{hub}/hub/sign-in", {"key": "".join(key.split()), "code": "".join(code.split())})
+                found = call(f"{hub}/hub/sign-in", {"key": key, "code": code})
                 if self.signing is attempt:
-                    self.saved.set(key="".join(key.split()), hub=hub, session=found["session"], name=found["name"],
-                                   role=found["role"], expires=found["expires"])  # fmt: skip
-                answer("signed-in", None)
+                    self.saved.set(key=key, hub=hub, session=found["session"], name=found["name"], role=found["role"],
+                                   expires=found["expires"])  # fmt: skip
+                answer("")
             except (ValueError, ConnectionError) as exc:
-                why = "Type the 6-digit code from your authenticator app" if str(exc) == "code needed" else str(exc)
-                answer("sign-in-failed", (key, why))
+                answer("Type the 6-digit code from your authenticator app" if str(exc) == "code needed" else str(exc))
             except Exception as exc:  # (never left saying "Signing in…")
-                answer("sign-in-failed", (key, f"Couldn't sign in: {exc}"))
+                answer(f"Couldn't sign in: {exc}")
 
         threading.Thread(target=work, daemon=True).start()
-        # never left saying "Signing in…": finding the server's address isn't bound by the request's own timeout
-        self.root.after(SIGN_IN_SECONDS * 1000, lambda: answer("sign-in-failed", (key, "Your server didn't answer: "
-                        "check your internet connection and sign in again")))  # fmt: skip
+        # (finding the server's address isn't bound by the request's own timeout)
+        timer = threading.Timer(SIGN_IN_SECONDS, answer, args=("Your server didn't answer: check your internet "
+                                                               "connection and sign in again",))  # fmt: skip
+        timer.daemon = True
+        timer.start()
 
-    def running_screen(self) -> None:
-        self.clear()
-        self.root.unbind("<Return>")
-        role = "Admin" if self.saved.get("role") == "admin" else "Researcher"
-        self.title(APP, f"Signed in as {self.saved.get('name')} ({role}). Keep this window open while you use "
-                        "Mirage: closing it stops Mirage.")  # fmt: skip
-        self.status = ttk.Label(self.frame, text="Starting…", wraplength=460, justify="left")
-        self.status.pack(anchor="w", pady=(0, 12))
-        self.progress = ttk.Progressbar(self.frame, mode="indeterminate")
-        self.progress.pack(fill="x")
-        self.progress.start(12)
-        row = ttk.Frame(self.frame)
-        row.pack(anchor="w", pady=16)
-        self.open_button = ttk.Button(row, text="Open Mirage", command=self.open_browser)
-        self.open_button.pack(side="left")
-        self.open_button.state(["disabled"])
-        ttk.Button(row, text="Sign out", command=self.sign_out).pack(side="left", padx=8)
-        self.details = tk.Text(self.frame, height=8, wrap="word", relief="flat", font=("TkFixedFont", 9))
-        self.details.pack(fill="both", expand=True)
+    def sign_out(self) -> None:
+        if not self.ask("Sign out? Mirage stops, and you'll need your key to sign in again."):
+            return
+        self.showing += 1  # (what the stopping Mirage says from here on isn't for the sign-in screen)
+        threading.Thread(target=self.end_mirage, daemon=True).start()
+        self.saved.forget()
+        self.sign_in_screen()
+
+    # running Mirage ------------------------------------------------------------------------------------------------
+
+    def start_mirage(self) -> None:
         self.showing += 1
+        self.details = []
+        self.show(screen="starting", state="starting", status="Starting…", name=self.saved.get("name"),
+                  role=self.saved.get("role"))  # fmt: skip
         threading.Thread(target=self.keep_running, args=(self.showing,), daemon=True).start()
-
-    # running Mirage ---------------------------------------------------------------------------------------------
 
     def keep_running(self, run: int) -> None:
         """Install, start, and start again on each update, until the window closes or signs out (a newer run)."""
 
-        def tell(kind: str, value: Any) -> None:  # (news from a run no longer shown is dropped in pump)
-            self.events.put((kind, (run, value)))
-
         def say(text: str) -> None:
-            tell("say", text)
+            if run == self.showing:
+                self.change(status=text + "…")
+                self.detail(text)
+
+        def stopped(status: str) -> None:
+            if run == self.showing:
+                self.to_launcher()
+                self.change(state="stopped", status=status)
 
         while run == self.showing:
             try:
@@ -182,18 +190,24 @@ class App:
                     self.end_mirage()
                     return
                 if process.poll() is None:
-                    tell("running", version)
+                    self.change(state="running", status=f"Mirage is running (version {version[:7]}).")
+                    self.to_dashboard()
                 code = process.wait()
                 if code == RESTART_CODE:
+                    if run == self.showing:
+                        self.to_launcher()
+                        self.change(state="starting")
                     say("Updating Mirage")
                     continue
-                tell("stopped", code)
+                stopped(f"Mirage stopped (code {code}). Its console: {base() / 'home' / 'mirage.log'}")
                 return
             except Refused as exc:  # the hub turned the session down: sign in again
-                tell("signed-out", str(exc))
+                if run == self.showing:
+                    self.saved.set(session="")
+                    self.sign_in_screen(self.saved.get("key"), f"Sign in again: {exc}")
                 return
             except Exception as exc:  # shown; tried again with Start again
-                tell("failed", str(exc))
+                stopped(f"Couldn't start Mirage: {exc}")
                 return
 
     def end_mirage(self) -> None:
@@ -210,202 +224,291 @@ class App:
                 process.kill()
                 process.wait()
 
-    def open_browser(self) -> None:
-        webbrowser.open(f"http://127.0.0.1:{PORT}/")
-
-    def sign_out(self) -> None:
-        if not messagebox.askyesno(APP, "Sign out? Mirage stops, and you'll need your key to sign in again."):
-            return
-        self.showing += 1  # (what the stopping Mirage says from here on isn't for the sign-in screen)
-        threading.Thread(target=self.end_mirage, daemon=True).start()
-        self.saved.forget()
-        self.sign_in_screen()
-
-    def quit(self) -> None:
-        if self.mirage and self.mirage.poll() is None and not messagebox.askyesno(APP, "Close Mirage?"):
-            return
-        self.showing += 1
-        self.root.withdraw()  # (gone at once; Mirage gets its few seconds to save, then the app ends)
-        self.end_mirage()
-        self.root.destroy()
-
     # setting a server up ---------------------------------------------------------------------------------------
 
     def setup_screen(self) -> None:
-        self.clear()
-        self.root.unbind("<Return>")
-        self.title(
-            "Set up a server",
-            "Connects to your AWS server (Mirage installed on it), installs Tailscale, and makes its sign-in "
-            "address and your admin key.",
-        )
-        form = ttk.Frame(self.frame)
-        form.pack(fill="x")
-        ttk.Label(form, text="Server address (its public IPv4 address)").grid(row=0, column=0, sticky="w")
-        host = ttk.Entry(form, width=24)
-        host.grid(row=1, column=0, sticky="w", pady=(2, 8))
-        ttk.Label(form, text="User").grid(row=0, column=1, sticky="w", padx=(12, 0))
-        user = ttk.Entry(form, width=12)
-        user.insert(0, "ubuntu")
-        user.grid(row=1, column=1, sticky="w", padx=(12, 0), pady=(2, 8))
-        chosen = tk.StringVar(value="")
-        ttk.Label(form, textvariable=chosen, style="Muted.TLabel").grid(row=3, column=0, columnspan=2, sticky="w")
+        self.details = []
+        self.show(screen="setup", user="ubuntu", pem=self.pem)
 
-        def pick() -> None:
-            got = filedialog.askopenfilename(title="The server's key file (.pem)",
-                                             filetypes=[("Key file", "*.pem *.key"), ("Any file", "*")])  # fmt: skip
-            if got:
-                chosen.set(got)
+    def pick_key_file(self) -> None:
+        found = self.window.create_file_dialog(webview.FileDialog.OPEN, file_types=("Key file (*.pem;*.key)",
+                                                                                     "All files (*.*)"))  # fmt: skip
+        if found:
+            self.pem = str(found[0])
+            self.change(pem=self.pem, error="")
 
-        ttk.Button(form, text="Choose the key file (.pem)…", command=pick).grid(row=2, column=0, sticky="w")
-        row = ttk.Frame(self.frame)
-        row.pack(anchor="w", pady=12)
-        go = ttk.Button(row, text="Set up", command=lambda: self.set_up(host.get(), user.get(), chosen.get(), go))
-        go.pack(side="left")
-        ttk.Button(row, text="Back", command=lambda: self.sign_in_screen()).pack(side="left", padx=8)
-        self.login_button = ttk.Button(self.frame, text="Sign in to Tailscale")
-        self.setup_status = ttk.Label(self.frame, text="", wraplength=460, justify="left")
-        self.setup_status.pack(anchor="w")
-        self.details = tk.Text(self.frame, height=10, wrap="word", relief="flat", font=("TkFixedFont", 9))
-        self.details.pack(fill="both", expand=True, pady=(8, 0))
-
-    def set_up(self, host: str, user: str, pem: str, button: ttk.Button) -> None:
+    def setup(self, host: str, user: str) -> None:
         host, user = host.strip(), user.strip() or "ubuntu"
-        if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host) or not pem:
-            messagebox.showerror(APP, "Give the server's address and choose its key file.")
+        if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host) or not self.pem:
+            self.change(host=host, user=user, error="Give the server's address and choose its key file.")
             return
         if shutil.which("ssh") is None:
-            messagebox.showerror(APP, "This computer has no SSH: on Windows, Settings > Apps > Optional features > "
-                                 "OpenSSH Client.")  # fmt: skip
+            self.change(host=host, user=user, error="This computer has no SSH: on Windows, Settings > Apps > "
+                        "Optional features > OpenSSH Client.")  # fmt: skip
             return
-        button.state(["disabled"])
-        key_copy = base() / "server-key.pem"  # (SSH refuses a key others can read: a copy only you can)
-        private_file(key_copy, Path(pem).read_text(encoding="utf-8").strip() + "\n")
-        threading.Thread(target=self.run_setup, args=(host, user, key_copy, button), daemon=True).start()
+        self.change(host=host, user=user, busy=True, error="", status="Connecting…")
+        threading.Thread(target=self.run_setup, args=(host, user, Path(self.pem)), daemon=True).start()
 
-    def tell(self, kind: str, text: str) -> None:
-        self.events.put((kind, text))
-
-    def run_setup(self, host: str, user: str, pem: Path, button: ttk.Button, new_admin: bool = False) -> None:
+    def run_setup(self, host: str, user: str, pem: Path, new_admin: bool = False) -> None:
         self.server = (host, user, pem)
+
+        def tell(kind: str, text: str) -> None:
+            if kind == "setup-step":
+                self.change(status=text)
+                self.detail(text)
+            elif kind == "setup-login":
+                self.change(login=text)
+                webbrowser.open(text)
+            else:
+                self.detail(text)
+
         try:
-            self.events.put(("setup-done", set_up(host, user, pem, self.tell, new_admin)))
+            self.setup_done(set_up(host, user, pem, tell, new_admin))
         except Exception as exc:
-            self.events.put(("setup-failed", (str(exc), button)))
+            self.change(busy=False, error=str(exc))
 
     def new_admin(self) -> None:
-        self.setup_screen()
-        self.setup_status.configure(text="Making a new admin key…")
-        button = ttk.Button(self.frame)  # (nothing to re-enable on this run)
-        threading.Thread(target=self.run_setup, args=(*self.server, button, True), daemon=True).start()
+        if self.server is None:
+            return
+        self.show(screen="setup", host=self.server[0], user=self.server[1], pem=str(self.server[2]), busy=True,
+                  status="Making a new admin key…")  # fmt: skip
+        threading.Thread(target=self.run_setup, args=(*self.server, True), daemon=True).start()
 
     def setup_done(self, found: dict[str, str]) -> None:
-        self.clear()
         if "KEY" not in found:
-            self.title("Server set up", "It already has an admin: sign in with that key, or make a new admin key "
-                       "(for a lost one: revoke the old one afterwards on Settings > People).")  # fmt: skip
-            row = ttk.Frame(self.frame)
-            row.pack(anchor="w")
-            ttk.Button(row, text="Sign in", command=lambda: self.sign_in_screen()).pack(side="left")
-            ttk.Button(row, text="New admin key", command=self.new_admin).pack(side="left", padx=8)
+            self.show(screen="has-admin")
             return
-        self.title("Your admin key", "Shown once: save it in your password manager. Then add the code to your "
-                   "authenticator app (Google Authenticator, Microsoft Authenticator, 1Password).")  # fmt: skip
-        entry = ttk.Entry(self.frame)
-        entry.insert(0, found["KEY"])
-        entry.pack(fill="x")
-        ttk.Button(self.frame, text="Copy key", command=lambda: self.copy(found["KEY"])).pack(anchor="w", pady=6)
+        qr = ""
         try:
             import segno
 
             link = f"otpauth://totp/Mirage:Admin?secret={found['CODE']}&issuer=Mirage&digits=6"
-            png = io.BytesIO()
-            segno.make(link, error="m").save(png, kind="png", scale=5, border=2)
-            self.qr = tk.PhotoImage(data=base64.b64encode(png.getvalue()))
-            tk.Label(self.frame, image=self.qr).pack(anchor="w", pady=6)
-        except Exception:  # (no QR: the secret below works the same)
+            qr = segno.make(link, error="m").png_data_uri(scale=5, border=2)
+        except Exception:  # (no QR: the code shown works the same)
             pass
-        ttk.Label(self.frame, text=f"Or type into the app: {found['CODE']}", style="Muted.TLabel").pack(anchor="w")
-        ttk.Button(self.frame, text="Continue: sign in", command=lambda: self.sign_in_screen(found["KEY"])).pack(
-            anchor="w", pady=12)  # fmt: skip
+        self.show(screen="admin-key", made_key=found["KEY"], made_code=found.get("CODE", ""), qr=qr)
+
+    # the window's own ---------------------------------------------------------------------------------------------
+
+    def ask(self, question: str) -> bool:
+        """Asked in a dialog of the window's own. Never from the window's thread (a Mac's would wait on itself): from
+        the page's calls and the menu's, each on a thread of its own."""
+        return self.window is None or bool(self.window.create_confirmation_dialog(APP, question))
+
+
+def notify(title: str, text: str) -> None:
+    """A desktop notification (an alert from Mirage): the web view can't show its own."""
+    try:
+        if sys.platform == "darwin":
+            script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
+            subprocess.run(["osascript", "-e", script, title, text], timeout=10, check=False)
+        elif sys.platform == "win32":
+            script = (
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
+                "ContentType = WindowsRuntime] > $null;"
+                "$t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
+                "[Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+                "$x = $t.GetElementsByTagName('text');"
+                "$x.Item(0).AppendChild($t.CreateTextNode($env:MIRAGE_TITLE)) > $null;"
+                "$x.Item(1).AppendChild($t.CreateTextNode($env:MIRAGE_TEXT)) > $null;"
+                "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+                "'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe')"
+                ".Show([Windows.UI.Notifications.ToastNotification]::new($t))"
+            )  # (the title and text reach it as environment variables: never read as PowerShell)
+            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout=20,
+                           check=False, creationflags=NO_WINDOW,
+                           env={**os.environ, "MIRAGE_TITLE": title, "MIRAGE_TEXT": text})  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        pass  # (the alert still shows inside Mirage)
+
+
+def copy(text: str) -> None:
+    """`text` on the clipboard (your new admin key)."""
+    tool = ["pbcopy"] if sys.platform == "darwin" else ["clip"] if sys.platform == "win32" else ["xclip", "-sel", "c"]
+    flags = NO_WINDOW if sys.platform == "win32" else 0
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(tool, input=text.encode(), timeout=5, check=False, creationflags=flags)
+
+
+class Api:
+    """What the window's pages call (window.pywebview.api): the app's own screens, and Mirage's pages for its
+    desktop notifications. Only methods: the app itself is kept apart (_app), never handed to the page."""
+
+    def __init__(self, app: App) -> None:
+        self._app = app
+
+    def poll(self, seen: int) -> dict[str, Any] | None:
+        return self._app.poll(int(seen))
+
+    def sign_in(self, key: str, code: str = "") -> None:
+        self._app.sign_in(str(key), str(code))
+
+    def sign_in_screen(self, key: str = "") -> None:
+        self._app.sign_in_screen(str(key or self._app.saved.get("key")))
+
+    def continue_sign_in(self) -> None:
+        self._app.sign_in_screen(str(self._app.view.get("made_key", "")))
+
+    def sign_out(self) -> None:
+        self._app.sign_out()
+
+    def start_again(self) -> None:
+        self._app.start_mirage()
+
+    def open_mirage(self) -> None:
+        self._app.to_dashboard()
+
+    def open_browser(self) -> None:
+        webbrowser.open(DASHBOARD)
+
+    def setup_screen(self, _key: str = "") -> None:
+        self._app.setup_screen()
+
+    def pick_key_file(self) -> None:
+        self._app.pick_key_file()
+
+    def setup(self, host: str, user: str) -> None:
+        self._app.setup(str(host), str(user))
+
+    def new_admin(self) -> None:
+        self._app.new_admin()
+
+    def tailscale_login(self) -> None:
+        if login := self._app.view.get("login"):
+            webbrowser.open(str(login))
 
     def copy(self, text: str) -> None:
-        self.root.clipboard_clear()
-        self.root.clipboard_append(text)
+        copy(str(text))
 
-    # what the threads said -------------------------------------------------------------------------------------
+    def notify(self, title: str, text: str = "") -> None:
+        threading.Thread(target=notify, args=(str(title)[:200], str(text)[:500]), daemon=True).start()
 
-    def detail(self, text: str) -> None:
-        if hasattr(self, "details") and self.details.winfo_exists():
-            self.details.insert("end", text + "\n")
-            self.details.see("end")
 
-    RUN_NEWS = ("say", "running", "stopped", "failed", "signed-out")  # each tagged with its run (keep_running)
+def launcher_html() -> str:
+    return bundled("launcher.html").read_text(encoding="utf-8")
 
-    def pump(self) -> None:
-        while True:
+
+def menu(app: App) -> list[Menu]:
+    """The window's Mirage menu: back to the app's own screen, Mirage in your browser, reload, sign out."""
+
+    def reload() -> None:
+        if app.on_dashboard:
+            app.to_dashboard()
+
+    def status() -> None:
+        app.to_launcher()
+
+    return [Menu(APP, [MenuAction("App status", status), MenuAction("Reload", reload),
+                       MenuAction("Open in browser", lambda: webbrowser.open(DASHBOARD)), MenuSeparator(),
+                       MenuAction("Sign out", app.sign_out)])]  # fmt: skip
+
+
+def gui() -> Any:
+    """Windows: Edge's web view (WebView2) and nothing else (the old Internet Explorer one can't show Mirage)."""
+    return "edgechromium" if sys.platform == "win32" else None
+
+
+def main() -> None:
+    app = App()
+    make: Any = cast(Any, webview).create_window  # (its type isn't wholly given)
+    app.window = make(
+        APP, html=launcher_html(), js_api=Api(app), width=1360, height=880, min_size=(480, 520), text_select=True,
+        background_color="#0a0a0b", confirm_close=True,
+    )  # fmt: skip
+    app.begin()
+    webview.settings["ALLOW_DOWNLOADS"] = True  # (reports, results, backups: each to where you choose)
+    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True  # (an exchange's page opens in your browser)
+    storage = base() / "window"  # (what Mirage's pages remember: the tab you were on, your filters)
+    storage.mkdir(parents=True, exist_ok=True)
+    try:
+        webview.start(gui=gui(), private_mode=False, storage_path=str(storage), menu=menu(app),
+                      icon=str(bundled("icon.png")), localization=CLOSE_WORDS)  # fmt: skip
+    except Exception as exc:  # (Windows without Edge's web view: rare, but said rather than nothing)
+        missing(exc)
+    app.showing += 1  # the window closed: Mirage stopped (it gets its few seconds to save)
+    app.end_mirage()
+
+
+def missing(exc: Exception) -> None:
+    text = (f"Mirage couldn't open its window ({exc}). On Windows, install Microsoft Edge WebView2 from "
+            "go.microsoft.com/fwlink/p/?LinkId=2124703, then open Mirage again.")  # fmt: skip
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(0, text, APP, 0x10)  # pyright: ignore[reportAttributeAccessIssue]
+        webbrowser.open("https://go.microsoft.com/fwlink/p/?LinkId=2124703")
+    else:
+        print(text, file=sys.stderr)
+
+
+def self_test(out: Path) -> int:
+    """The built app checked on the machine that builds it (build.yml): its window opens, its own screen draws and
+    talks to the app, and a page from 127.0.0.1 (as Mirage's are) gets the bridge and keeps what it stores."""
+    import http.server
+    import socketserver
+
+    found: dict[str, Any] = {}
+
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = b"<!doctype html><title>t</title><a id=d href=/f.txt download>f</a>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    server = socketserver.TCPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    app = App.__new__(App)  # (no sign-in, no Mirage: only the window's own parts)
+    app.lock, app.version, app.details, app.on_dashboard, app.mirage = threading.Lock(), 0, [], False, None
+    app.view = {"screen": "sign-in", "key": "", "error": ""}
+    make: Any = cast(Any, webview).create_window
+    window: Any = make(APP, html=launcher_html(), js_api=Api(app), width=900, height=700)
+    app.window = window
+
+    def wait(script: str, seconds: float = 30) -> Any:
+        end = time.time() + seconds
+        while time.time() < end:
             try:
-                kind, value = self.events.get_nowait()
-            except queue.Empty:
-                break
-            if kind in self.RUN_NEWS:
-                run, value = value
-                if run != self.showing:
-                    continue  # (a Mirage stopped by signing out: its screen is gone)
-            try:
-                self.show(kind, value)
-            except Exception as exc:  # (one bad piece of news never stops the window taking the next)
-                with contextlib.suppress(Exception):
-                    self.detail(f"{kind}: {exc}")
-        self.root.after(100, self.pump)
+                got = window.evaluate_js(script)
+                if got:
+                    return got
+            except Exception as exc:  # (not ready yet)
+                found.setdefault("waits", []).append(str(exc)[:200])
+            time.sleep(0.5)
+        return None
 
-    def show(self, kind: str, value: Any) -> None:
-        if kind == "signed-in":
-            self.running_screen()
-        elif kind == "sign-in-failed":
-            self.sign_in_screen(*value)
-        elif kind == "say":
-            if hasattr(self, "status") and self.status.winfo_exists():
-                self.status.configure(text=value + "…")
-            self.detail(value)
-        elif kind == "running":
-            self.progress.stop()
-            self.progress.configure(mode="determinate", value=100)
-            self.status.configure(text=f"Mirage is running (version {value[:7]}). It updates itself.")
-            self.open_button.state(["!disabled"])
-            if not self.opened:
-                self.opened = True
-                self.open_browser()
-        elif kind == "stopped":
-            self.progress.stop()
-            self.status.configure(text=f"Mirage stopped (code {value}). Its console: {base() / 'home/mirage.log'}")
-            ttk.Button(self.frame, text="Start again", command=self.running_screen).pack(anchor="w")
-        elif kind == "failed":
-            self.progress.stop()
-            self.status.configure(text=f"Couldn't start Mirage: {value}")
-            ttk.Button(self.frame, text="Try again", command=self.running_screen).pack(anchor="w")
-        elif kind == "signed-out":
-            self.saved.set(session="")
-            self.sign_in_screen(self.saved.get("key"), f"Sign in again: {value}")
-        elif kind == "setup-step":
-            self.setup_status.configure(text=value)
-            self.detail(value)
-        elif kind == "setup-login":
-            self.login_button.configure(command=lambda url=value: webbrowser.open(url))
-            self.login_button.pack(anchor="w", pady=6)
-            webbrowser.open(value)
-        elif kind == "setup-line":
-            self.detail(value)
-        elif kind == "setup-done":
-            self.setup_done(value)
-        elif kind == "setup-failed":
-            why, button = value
-            self.setup_status.configure(text=why, foreground="#c33")
-            button.state(["!disabled"])
+    def run() -> None:
+        try:
+            found["bridge"] = bool(wait("!!(window.pywebview && window.pywebview.api && window.pywebview.api.poll)"))
+            found["draws"] = bool(wait("!!document.getElementById('sign-in')"))
+            app.show(screen="setup", user="ubuntu", pem="")
+            found["redraws"] = bool(wait("!!document.getElementById('setup')"))
+            window.load_url(f"http://127.0.0.1:{server.server_address[1]}/")
+            found["page_bridge"] = bool(wait("!!(window.pywebview && window.pywebview.api && "
+                                             "window.pywebview.api.notify)"))  # fmt: skip
+            found["storage"] = wait("(localStorage.setItem('mirage-test', '1'), "
+                                    "localStorage.getItem('mirage-test') === '1')") is True  # fmt: skip
+        except Exception as exc:
+            found["error"] = repr(exc)
+        finally:
+            out.write_text(json.dumps(found, indent=1))
+            window.destroy()
 
-    def run(self) -> None:
-        self.root.mainloop()
+    storage = Path(os.environ.get("TMPDIR", "/tmp") if sys.platform != "win32" else os.environ["TEMP"]) / "mirage-test"
+    storage.mkdir(parents=True, exist_ok=True)
+    webview.start(run, gui=gui(), private_mode=False, storage_path=str(storage))
+    server.shutdown()
+    print(out.read_text() if out.exists() else "{}")
+    passed = out.exists() and all(found.get(k) for k in ("bridge", "draws", "redraws", "page_bridge", "storage"))
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
-    App().run()
+    if len(sys.argv) > 2 and sys.argv[1] == "--self-test":
+        sys.exit(self_test(Path(sys.argv[2])))
+    main()

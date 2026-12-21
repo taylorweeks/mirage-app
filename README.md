@@ -15,8 +15,9 @@ Download, open, paste your key. That's all.
 
 **Sign in.** Paste the key your admin gave you. Admins also type the 6-digit code from their authenticator app.
 
-The first start installs Mirage (a few minutes). After that Mirage opens in your browser in seconds, and installs
-each update by itself. Keep the Mirage window open while you use it: closing it stops Mirage.
+The first start installs Mirage (a few minutes). After that Mirage opens right in the app's window in seconds, and
+installs each update by itself. Closing the window stops Mirage. The **Mirage Strategies** menu has App status,
+Reload, Open in browser and Sign out.
 
 Admins with a new server: **Set up a server** on the sign-in screen (server address, and the key file AWS gave you).
 
