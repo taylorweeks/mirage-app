@@ -30,6 +30,7 @@ from mirage_app import (
     bundled,
     call,
     install,
+    move_in,
     read_key,
     set_up,
     start,
@@ -409,6 +410,8 @@ def gui() -> Any:
 
 
 def main() -> None:
+    if move_in():  # opened from the download: now in Applications (Mac) or your programs folder (Windows)
+        return
     app = App()
     make: Any = cast(Any, webview).create_window  # (its type isn't wholly given)
     app.window = make(

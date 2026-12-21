@@ -13,6 +13,7 @@ Only the standard library, plus segno for the QR code shown after setting a serv
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.client
 import json
@@ -285,6 +286,117 @@ def answering() -> bool:
             return True
     except (OSError, urllib.error.URLError):
         return False
+
+
+WINDOWS_EXE = "Mirage-Strategies.exe"  # the Windows download (launcher/build.yml: --name)
+MAC_VOLUME = Path("/Volumes") / APP  # the Mac download, opened (launcher/build.yml: -volname)
+
+
+def _bundle(exe: Path) -> Path | None:
+    """The Mac app (the .app folder) this program runs from."""
+    return next((p for p in exe.parents if p.suffix == ".app"), None)
+
+
+def home_of_apps() -> Path:
+    """Where the app belongs on Windows: your own programs folder (no admin needed)."""
+    root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    return root / "Programs" / APP
+
+
+def misplaced() -> bool:
+    """True when this is the built app opened from where it was downloaded, not from Applications (Mac) or your
+    programs folder (Windows). Run from source, or with MIRAGE_STAY set, it stays where it is."""
+    if not getattr(sys, "frozen", False) or os.environ.get("MIRAGE_STAY"):
+        return False
+    exe = Path(sys.executable).resolve()
+    if sys.platform == "darwin":
+        bundle = _bundle(exe)
+        return bundle is not None and bundle.parent not in (Path("/Applications"), Path.home() / "Applications")
+    if sys.platform == "win32":
+        return os.path.normcase(exe.parent) != os.path.normcase(home_of_apps())
+    return False
+
+
+def _fresh_env() -> dict[str, str]:
+    """This app's environment for the copy it opens: that copy starts as itself, not as part of this one."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("_PYI", "_MEI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+def _place_mac(bundle: Path) -> Path | None:
+    """Copies the app into Applications (yours, when the Mac's needs an admin), replacing an older one."""
+    for apps in (Path("/Applications"), Path.home() / "Applications"):
+        place, fresh, old = (apps / f"{prefix}{bundle.name}{suffix}" for prefix, suffix in
+                             (("", ""), (".", ".new"), (".", ".old")))  # fmt: skip
+        try:
+            apps.mkdir(exist_ok=True)
+            shutil.rmtree(fresh, ignore_errors=True)
+            subprocess.run(["/usr/bin/ditto", str(bundle), str(fresh)], check=True, capture_output=True, timeout=300)
+            # Opened once already (you allowed it): the copy opens without asking again
+            subprocess.run(["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(fresh)], capture_output=True,
+                           timeout=60)  # fmt: skip
+            shutil.rmtree(old, ignore_errors=True)
+            if place.exists():
+                place.rename(old)
+            fresh.rename(place)
+        except (OSError, subprocess.SubprocessError):
+            shutil.rmtree(fresh, ignore_errors=True)
+            continue
+        shutil.rmtree(old, ignore_errors=True)
+        return place
+    return None
+
+
+def _shortcuts(exe: Path) -> None:
+    """Start menu and desktop shortcuts to the app (Windows)."""
+    script = (
+        "$w = New-Object -ComObject WScript.Shell; "
+        "foreach ($d in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) { "
+        "$s = $w.CreateShortcut((Join-Path $d ($env:MIRAGE_NAME + '.lnk'))); $s.TargetPath = $env:MIRAGE_EXE; "
+        "$s.WorkingDirectory = (Split-Path $env:MIRAGE_EXE); $s.Save() }"
+    )
+    env = {**os.environ, "MIRAGE_NAME": APP, "MIRAGE_EXE": str(exe)}
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
+        subprocess.run(args, env=env, capture_output=True, timeout=60, creationflags=NO_WINDOW)
+
+
+def move_in() -> bool:
+    """Moves the app where apps belong and opens it from there: into Applications on a Mac (the download then
+    ejects), into your programs folder on Windows with Start menu and desktop shortcuts (the download is then
+    deleted). True: the moved copy is opening, so this one closes. False: it stays where it is (already in place,
+    or the move couldn't be made, e.g. the copy there is open)."""
+    if not misplaced():
+        return False
+    exe = Path(sys.executable).resolve()
+    if sys.platform == "darwin":
+        bundle = _bundle(exe)
+        place = _place_mac(bundle) if bundle else None
+        if place is None:
+            return False
+        subprocess.Popen(["/usr/bin/open", "-n", str(place)], env=_fresh_env())
+        if MAC_VOLUME.exists():  # opened from the .dmg: eject it once this copy has closed
+            tidy = ["/bin/sh", "-c", 'sleep 3; /usr/bin/hdiutil detach "$1" -quiet', "sh", str(MAC_VOLUME)]
+            subprocess.Popen(tidy, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    target = home_of_apps() / WINDOWS_EXE
+    fresh = target.with_name(target.name + ".new")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(exe, fresh)
+        os.replace(fresh, target)  # (refused while the one there is open: this copy then stays where it is)
+    except OSError:
+        with contextlib.suppress(OSError):
+            fresh.unlink()
+        return False
+    _shortcuts(target)
+    detached = 0x00000008 | 0x00000200  # DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen([str(target)], env=_fresh_env(), creationflags=detached, close_fds=True)
+    # The download, deleted once this copy has closed
+    subprocess.Popen(f'cmd /c ping -n 4 127.0.0.1 >nul & del /f /q "{exe}"', creationflags=NO_WINDOW | detached,
+                     close_fds=True)  # fmt: skip
+    return True
 
 
 def bundled(name: str) -> Path:
