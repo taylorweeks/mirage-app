@@ -52,6 +52,8 @@ class App:
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.signing: object | None = None  # the sign-in waited on now
         self.mirage: subprocess.Popen[bytes] | None = None
+        self.showing = 0  # which start of Mirage the window shows now: a stopped one's news is ignored
+        self.ending = threading.Lock()  # (one Mirage at a time: the next starts once the last has ended)
         self.opened = False
         self.frame = ttk.Frame(self.root, padding=24)
         self.frame.pack(fill="both", expand=True)
@@ -123,7 +125,7 @@ class App:
             except (ValueError, ConnectionError) as exc:
                 why = "Type the 6-digit code from your authenticator app" if str(exc) == "code needed" else str(exc)
                 answer("sign-in-failed", (key, why))
-            except Exception as exc:  # noqa: BLE001 (never left saying "Signing in…")
+            except Exception as exc:  # (never left saying "Signing in…")
                 answer("sign-in-failed", (key, f"Couldn't sign in: {exc}"))
 
         threading.Thread(target=work, daemon=True).start()
@@ -150,38 +152,63 @@ class App:
         ttk.Button(row, text="Sign out", command=self.sign_out).pack(side="left", padx=8)
         self.details = tk.Text(self.frame, height=8, wrap="word", relief="flat", font=("TkFixedFont", 9))
         self.details.pack(fill="both", expand=True)
-        threading.Thread(target=self.keep_running, daemon=True).start()
+        self.showing += 1
+        threading.Thread(target=self.keep_running, args=(self.showing,), daemon=True).start()
 
     # running Mirage ---------------------------------------------------------------------------------------------
 
-    def say(self, text: str) -> None:
-        self.events.put(("say", text))
+    def keep_running(self, run: int) -> None:
+        """Install, start, and start again on each update, until the window closes or signs out (a newer run)."""
 
-    def keep_running(self) -> None:
-        """Install, start, and start again on each update, until the window closes."""
-        while True:
+        def tell(kind: str, value: Any) -> None:  # (news from a run no longer shown is dropped in pump)
+            self.events.put((kind, (run, value)))
+
+        def say(text: str) -> None:
+            tell("say", text)
+
+        while run == self.showing:
             try:
-                folder, version = install(self.saved.get("hub"), self.saved.get("session"), self.say)
-                self.say("Starting Mirage")
-                self.mirage = start(folder, version, self.saved)
+                self.end_mirage()  # (the one before, still ending after a sign out, has the dashboard's port)
+                folder, version = install(self.saved.get("hub"), self.saved.get("session"), say)
+                if run != self.showing:
+                    return
+                say("Starting Mirage")
+                process = self.mirage = start(folder, version, self.saved)
                 for _ in range(600):
-                    if answering() or self.mirage.poll() is not None:
+                    if run != self.showing or answering() or process.poll() is not None:
                         break
                     time.sleep(0.5)
-                if self.mirage.poll() is None:
-                    self.events.put(("running", version))
-                code = self.mirage.wait()
+                if run != self.showing:
+                    self.end_mirage()
+                    return
+                if process.poll() is None:
+                    tell("running", version)
+                code = process.wait()
                 if code == RESTART_CODE:
-                    self.say("Updating Mirage")
+                    say("Updating Mirage")
                     continue
-                self.events.put(("stopped", code))
+                tell("stopped", code)
                 return
             except Refused as exc:  # the hub turned the session down: sign in again
-                self.events.put(("signed-out", str(exc)))
+                tell("signed-out", str(exc))
                 return
             except Exception as exc:  # shown; tried again with Start again
-                self.events.put(("failed", str(exc)))
+                tell("failed", str(exc))
                 return
+
+    def end_mirage(self) -> None:
+        """The running Mirage stopped and waited on (up to 20 s, then killed). Never from the window's own thread
+        while the window is shown: it would freeze while Mirage saves what it has."""
+        with self.ending:
+            process = self.mirage
+            if process is None or process.poll() is not None:
+                return
+            process.terminate()
+            try:
+                process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
     def open_browser(self) -> None:
         webbrowser.open(f"http://127.0.0.1:{PORT}/")
@@ -189,22 +216,17 @@ class App:
     def sign_out(self) -> None:
         if not messagebox.askyesno(APP, "Sign out? Mirage stops, and you'll need your key to sign in again."):
             return
-        self.stop()
+        self.showing += 1  # (what the stopping Mirage says from here on isn't for the sign-in screen)
+        threading.Thread(target=self.end_mirage, daemon=True).start()
         self.saved.forget()
         self.sign_in_screen()
-
-    def stop(self) -> None:
-        if self.mirage and self.mirage.poll() is None:
-            self.mirage.terminate()
-            try:
-                self.mirage.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                self.mirage.kill()
 
     def quit(self) -> None:
         if self.mirage and self.mirage.poll() is None and not messagebox.askyesno(APP, "Close Mirage?"):
             return
-        self.stop()
+        self.showing += 1
+        self.root.withdraw()  # (gone at once; Mirage gets its few seconds to save, then the app ends)
+        self.end_mirage()
         self.root.destroy()
 
     # setting a server up ---------------------------------------------------------------------------------------
@@ -318,55 +340,68 @@ class App:
             self.details.insert("end", text + "\n")
             self.details.see("end")
 
+    RUN_NEWS = ("say", "running", "stopped", "failed", "signed-out")  # each tagged with its run (keep_running)
+
     def pump(self) -> None:
         while True:
             try:
                 kind, value = self.events.get_nowait()
             except queue.Empty:
                 break
-            if kind == "signed-in":
-                self.running_screen()
-            elif kind == "sign-in-failed":
-                self.sign_in_screen(*value)
-            elif kind == "say":
-                if hasattr(self, "status") and self.status.winfo_exists():
-                    self.status.configure(text=value + "…")
-                self.detail(value)
-            elif kind == "running":
-                self.progress.stop()
-                self.progress.configure(mode="determinate", value=100)
-                self.status.configure(text=f"Mirage is running (version {value[:7]}). It updates itself.")
-                self.open_button.state(["!disabled"])
-                if not self.opened:
-                    self.opened = True
-                    self.open_browser()
-            elif kind == "stopped":
-                self.progress.stop()
-                self.status.configure(text=f"Mirage stopped (code {value}). Its console: {base() / 'home/mirage.log'}")
-                ttk.Button(self.frame, text="Start again", command=self.running_screen).pack(anchor="w")
-            elif kind == "failed":
-                self.progress.stop()
-                self.status.configure(text=f"Couldn't start Mirage: {value}")
-                ttk.Button(self.frame, text="Try again", command=self.running_screen).pack(anchor="w")
-            elif kind == "signed-out":
-                self.saved.set(session="")
-                self.sign_in_screen(self.saved.get("key"), f"Sign in again: {value}")
-            elif kind == "setup-step":
-                self.setup_status.configure(text=value)
-                self.detail(value)
-            elif kind == "setup-login":
-                self.login_button.configure(command=lambda url=value: webbrowser.open(url))
-                self.login_button.pack(anchor="w", pady=6)
-                webbrowser.open(value)
-            elif kind == "setup-line":
-                self.detail(value)
-            elif kind == "setup-done":
-                self.setup_done(value)
-            elif kind == "setup-failed":
-                why, button = value
-                self.setup_status.configure(text=why, foreground="#c33")
-                button.state(["!disabled"])
+            if kind in self.RUN_NEWS:
+                run, value = value
+                if run != self.showing:
+                    continue  # (a Mirage stopped by signing out: its screen is gone)
+            try:
+                self.show(kind, value)
+            except Exception as exc:  # (one bad piece of news never stops the window taking the next)
+                with contextlib.suppress(Exception):
+                    self.detail(f"{kind}: {exc}")
         self.root.after(100, self.pump)
+
+    def show(self, kind: str, value: Any) -> None:
+        if kind == "signed-in":
+            self.running_screen()
+        elif kind == "sign-in-failed":
+            self.sign_in_screen(*value)
+        elif kind == "say":
+            if hasattr(self, "status") and self.status.winfo_exists():
+                self.status.configure(text=value + "…")
+            self.detail(value)
+        elif kind == "running":
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=100)
+            self.status.configure(text=f"Mirage is running (version {value[:7]}). It updates itself.")
+            self.open_button.state(["!disabled"])
+            if not self.opened:
+                self.opened = True
+                self.open_browser()
+        elif kind == "stopped":
+            self.progress.stop()
+            self.status.configure(text=f"Mirage stopped (code {value}). Its console: {base() / 'home/mirage.log'}")
+            ttk.Button(self.frame, text="Start again", command=self.running_screen).pack(anchor="w")
+        elif kind == "failed":
+            self.progress.stop()
+            self.status.configure(text=f"Couldn't start Mirage: {value}")
+            ttk.Button(self.frame, text="Try again", command=self.running_screen).pack(anchor="w")
+        elif kind == "signed-out":
+            self.saved.set(session="")
+            self.sign_in_screen(self.saved.get("key"), f"Sign in again: {value}")
+        elif kind == "setup-step":
+            self.setup_status.configure(text=value)
+            self.detail(value)
+        elif kind == "setup-login":
+            self.login_button.configure(command=lambda url=value: webbrowser.open(url))
+            self.login_button.pack(anchor="w", pady=6)
+            webbrowser.open(value)
+        elif kind == "setup-line":
+            self.detail(value)
+        elif kind == "setup-done":
+            self.setup_done(value)
+        elif kind == "setup-failed":
+            why, button = value
+            self.setup_status.configure(text=why, foreground="#c33")
+            button.state(["!disabled"])
 
     def run(self) -> None:
         self.root.mainloop()
