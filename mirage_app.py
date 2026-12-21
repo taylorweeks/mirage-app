@@ -13,6 +13,7 @@ Only the standard library, plus segno for the QR code shown after setting a serv
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -23,7 +24,6 @@ import ssl
 import stat
 import subprocess
 import sys
-import tarfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -36,7 +36,20 @@ PORT = 8765  # Mirage's dashboard, on this computer only
 RESTART_CODE = 75  # Mirage ends with this to be updated and started again (mirage/update.py)
 KEY_PREFIX = "mirage1."
 PYTHON = "3.13"
-UV = "https://github.com/astral-sh/uv/releases/latest/download/"
+# uv, pinned to one version and checked against PyPI's checksum of each computer's build before it runs: a download
+# that isn't exactly that file is never run. Upgraded on purpose (PyPI: the version's files, their sha256).
+UV_VERSION = "0.13.12"
+UV = "https://files.pythonhosted.org/packages/py3/u/uv/"
+UV_BUILDS = {  # (platform, arm) -> the wheel's tag, its sha256
+    ("win32", False): ("win_amd64", "6122dd1196dc2fcd236c4d13a327eeae995ec62bf3b85428c8aef7c72ccf0808"),
+    ("win32", True): ("win_arm64", "b2901f0d8648dcbb7133dce535373c0d5a260782f63af3942d5935d0f10cf4b7"),
+    ("darwin", True): ("macosx_11_0_arm64", "b936899bf70be332514f79d405d9c5ffaf9b3a76b9a300b6d377e3b5bc6ecb83"),
+    ("darwin", False): ("macosx_10_12_x86_64", "eb96dacbdf28bb9850da383be8407c7444bd83775941885fd6f5477565c687bf"),
+    ("linux", True): ("manylinux2014_aarch64.manylinux_2_17_aarch64.musllinux_1_1_aarch64",
+                      "ea089187bcc07ea7556072c008be5d29c527dfa697386dc49afe82a5ea3632b4"),
+    ("linux", False): ("manylinux2014_x86_64.manylinux_2_17_x86_64",
+                       "b474962e22ab0a1ee00921698763df427e944c166e27b0699c7f87db4dc80f7a"),
+}  # fmt: skip
 
 
 def _certificates() -> ssl.SSLContext:
@@ -97,6 +110,10 @@ class Saved:
         self.path.unlink(missing_ok=True)
 
 
+# A key's server: a Tailscale Funnel address (https://<server>.<tailnet>.ts.net:<port>), or this computer (a test)
+HUB_ADDRESS = re.compile(r"^(https://[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net(:\d+)?|http://127\.0\.0\.1:\d+)$")
+
+
 def read_key(key: str) -> tuple[str, str]:
     """A key's hub address and secret (mirage/hub.py make_key)."""
     key = "".join(key.split())
@@ -105,9 +122,12 @@ def read_key(key: str) -> tuple[str, str]:
     text = key[len(KEY_PREFIX) :]
     try:
         found = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
-        return str(found["u"]).rstrip("/"), str(found["k"])
+        address, secret = str(found["u"]).rstrip("/"), str(found["k"])
     except (ValueError, KeyError, TypeError):
         raise ValueError("That key is incomplete: copy all of it") from None
+    if not HUB_ADDRESS.match(address):  # (a made-up key can't send the app to another site to install from)
+        raise ValueError("That key's server isn't a Mirage server's address: ask your admin for a new key")
+    return address, secret
 
 
 class Refused(ValueError):
@@ -157,26 +177,19 @@ def uv() -> Path:
     exe = folder / ("uv.exe" if sys.platform == "win32" else "uv")
     if exe.exists():
         return exe
-    machine = platform.machine().lower()
-    arm = machine in ("arm64", "aarch64")
-    name = {
-        "win32": "uv-x86_64-pc-windows-msvc.zip" if not arm else "uv-aarch64-pc-windows-msvc.zip",
-        "darwin": "uv-aarch64-apple-darwin.tar.gz" if arm else "uv-x86_64-apple-darwin.tar.gz",
-    }.get(sys.platform, "uv-aarch64-unknown-linux-gnu.tar.gz" if arm else "uv-x86_64-unknown-linux-gnu.tar.gz")
+    arm = platform.machine().lower() in ("arm64", "aarch64")
+    tag, digest = UV_BUILDS[(sys.platform if sys.platform in ("win32", "darwin") else "linux", arm)]
+    name = f"uv-{UV_VERSION}-py3-none-{tag}.whl"
     folder.mkdir(parents=True, exist_ok=True)
     archive = folder / name
     download(UV + name, archive)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+        archive.unlink(missing_ok=True)
+        raise RuntimeError("The Python installer downloaded wasn't the expected file: try again later")
     wanted, part = exe.name, exe.with_name(exe.name + ".part")  # (put in place whole, or not at all)
-    if name.endswith(".zip"):
-        with zipfile.ZipFile(archive) as z:
-            member = next(m for m in z.namelist() if Path(m).name == wanted)
-            part.write_bytes(z.read(member))
-    else:
-        with tarfile.open(archive) as t:
-            member = next(m for m in t.getmembers() if Path(m.name).name == wanted)
-            got = t.extractfile(member)
-            assert got is not None
-            part.write_bytes(got.read())
+    with zipfile.ZipFile(archive) as z:  # (a wheel is a zip: the program is in its scripts)
+        member = next(m for m in z.namelist() if Path(m).name == wanted and "/scripts/" in m)
+        part.write_bytes(z.read(member))
     part.chmod(part.stat().st_mode | stat.S_IEXEC)
     os.replace(part, exe)
     archive.unlink(missing_ok=True)
