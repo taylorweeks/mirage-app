@@ -130,11 +130,18 @@ def until(what: str, done: Callable[[], Any], seconds: float = 90) -> None:
             print(f"ok: {what} ({time.monotonic() - began:.0f}s)", flush=True)
             return
         time.sleep(0.3)
-    print(f"FAILED: {what}\nwindows: {windows()}\nasked: {asked}", flush=True)
+    print(f"FAILED: {what} ({time.strftime('%H:%M:%S')})\nwindows: {windows()}\nasked: {asked}", flush=True)
     for p in [updates.folder(), *updates.folder().glob("*"), *updates.folder().glob("*/*")]:
         print(p, p.stat().st_size if p.is_file() else "")
+    if WINDOWS:
+        print(_powershell("Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'Mirage|WerFault' } | "
+                          "ForEach-Object { \"$($_.ProcessId) of $($_.ParentProcessId) since $($_.CreationDate): "
+                          "$($_.CommandLine)\" }"))  # fmt: skip
+    else:
+        print(subprocess.run(["pgrep", "-fl", updates.APP], capture_output=True, text=True).stdout)
     for log in (updates.base() / "app.log", updates.folder() / "started.log"):
         print(log.name, log.read_text(encoding="utf-8", errors="replace")[-3000:] if log.exists() else "isn't there")
+    sys.stdout.flush()  # (os._exit doesn't)
     end()
     os._exit(1)
 
@@ -210,6 +217,10 @@ def main() -> None:
         end()
         start()
         until("the old build opens instead", lambda: is_build(1) and shows(place), 200)
+        if offered == 3:  # (it may only have been slow: tried once more)
+            end()
+            start()
+            until("and the second time", lambda: shows(place), 80)
         assert is_build(1), "the old build isn't the one in place"
         asked.clear()
         time.sleep(8)
@@ -225,7 +236,7 @@ def main() -> None:
     end()
     start()
     until("it's in place, and open", lambda: is_build(LAST) and shows(place), 180)
-    time.sleep(updates.TRY_SECONDS + 20)
+    time.sleep(updates.WATCH_SECONDS + 20)
     assert is_build(LAST) and shows(place), "the new build was taken away again"
     print("ok: and it stays", flush=True)
     end()
@@ -235,6 +246,7 @@ def main() -> None:
     end()
     if WINDOWS:  # (an antivirus reading the app: Windows won't have it replaced meanwhile)
         with place.open("rb"):
+            print(f"held, and started at {time.strftime('%H:%M:%S')}", flush=True)
             start()
             until("the app held by another program: the old build opens", lambda: is_build(1) and shows(place), 180)
         end()

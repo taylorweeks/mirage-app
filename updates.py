@@ -51,7 +51,9 @@ API = "https://api.github.com/repos/taylorweeks/mirage-app/releases/latest"
 MANIFEST = "update.json"
 DOWNLOADS = {"win32": WINDOWS_EXE, "darwin": "Mirage-Strategies.dmg"}
 EVERY_SECONDS = 3 * 3600.0  # how often an open app asks
-TRY_SECONDS = 90.0  # a new build that hasn't drawn its window this long after it was started never will
+TRY_SECONDS = 30.0  # you wait this long on a new build that shows nothing, then the one you had opens
+SLOW_TRIES = 2  # openings one that shows nothing in time is given (a slow PC is quicker the second time)
+WATCH_SECONDS = 90.0  # and one opened from its place, with "Updating…" on the screen
 TRIES = 5  # openings a build that draws, but never gets in place, is given
 ALONE_SECONDS = 30.0  # the app that started a new build is gone well within this
 LARGEST = 1 << 30
@@ -339,10 +341,10 @@ def _end(process: subprocess.Popen[bytes]) -> None:
         process.wait(20)
 
 
-def _draws(process: subprocess.Popen[bytes], *marks: Path) -> bool:
+def _draws(process: subprocess.Popen[bytes], seconds: float, *marks: Path) -> bool:
     """Whether a build just started says, with one of these files, that its window drew (or that you closed it
     first). One that doesn't is ended."""
-    until = time.monotonic() + TRY_SECONDS
+    until = time.monotonic() + seconds
     while True:
         over = process.poll() is not None or time.monotonic() > until  # (looked at first: a mark can be its last act)
         if any(mark.exists() for mark in marks):
@@ -375,10 +377,18 @@ def try_newer(mine: Open) -> bool:
         (there / mark).unlink(missing_ok=True)
     tried = _number(there / "tries") + 1
     (there / "tries").write_text(str(tried), encoding="utf-8")
-    if tried <= TRIES and _draws(_start(_app_in(there), UPDATE, str(here)), there / OPENED, there / CLOSED):
-        if (there / CLOSED).exists():
-            (there / "tries").unlink()
-        return True
+    if tried <= TRIES:
+        note(f"build {number} is tried from beside")
+        process = _start(_app_in(there), UPDATE, str(here))
+        began = time.monotonic()
+        if _draws(process, TRY_SECONDS, there / OPENED, there / CLOSED):
+            if (there / CLOSED).exists():
+                (there / "tries").unlink()
+            note("it opened: this one closes")
+            return True
+        note(f"it didn't open (code {process.poll()}): this one does")
+        if time.monotonic() - began >= TRY_SECONDS and tried < SLOW_TRIES:
+            return False
     _give_up(number)
     shutil.rmtree(there, ignore_errors=True)
     return False
@@ -481,29 +491,63 @@ def _put_back(old: Path, where: Path) -> None:
                 raise
 
 
-def take_over(where: Path, mine: Open, go: Callable[[], bool], hide: Callable[[], None]) -> None:
-    """All a new build started from beside does once it has drawn: in place, then the app opened from there, watched
-    until that one has drawn (this window then goes: `hide`) and stayed open, else the old one is put back. `go`: False
-    once you've closed it."""
+def note(text: str) -> None:
+    """A line in the app's log (window.keep_log), never in the way of what's being done."""
+    with contextlib.suppress(Exception):
+        print(f"{time.strftime('%H:%M:%S')} {text}", file=sys.stderr, flush=True)
+
+
+def _open(where: Path, mine: Open) -> None:
+    """The app opened from its place, for certain: started again until it holds its own byte of app.open."""
+    for _ in range(5):
+        try:
+            process = _start(where, AS_IS)
+        except OSError as exc:  # (its file held, say)
+            note(f"the app didn't start: {exc!r}")
+            time.sleep(2)
+            continue
+        until = time.monotonic() + TRY_SECONDS
+        while process.poll() is None and time.monotonic() < until:
+            if not mine.alone():
+                return note("the app is open again")
+            time.sleep(0.1)
+        note(f"the app started, and didn't open (code {process.poll()})")
+        _end(process)
+
+
+def _took_over(where: Path, mine: Open, go: Callable[[], bool], hide: Callable[[], None]) -> bool:
+    """take_over's work. False: the app in place is still to be opened."""
     say(OPENED)
     number = int(stamp()["number"])
     there = folder() / str(number)
     try:
         old = put_in_place(where, mine, go)
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"Not updated this time: {exc}", file=sys.stderr)
-        if isinstance(exc, Busy):
-            (there / "tries").unlink(missing_ok=True)
-        if go():
-            _start(where, AS_IS)
-        return
+    except Busy:
+        (there / "tries").unlink(missing_ok=True)
+        raise
+    note(f"build {number} is in place")
     process = _start(where, AS_IS)
-    if _draws(process, there / OPENED_THERE, there / CLOSED):
+    if _draws(process, WATCH_SECONDS, there / OPENED_THERE, there / CLOSED):
         hide()
-        if _draws(process, there / STAYED, there / CLOSED):
-            return
-    print("It doesn't open from its place: the one before is put back", file=sys.stderr)
+        if _draws(process, WATCH_SECONDS, there / STAYED, there / CLOSED):
+            return True
+    note("it doesn't open from its place: the one before is put back")
     _put_back(old, where)
     with contextlib.suppress(OSError):  # (the disk full)
         _give_up(number)
-    _start(where, AS_IS)
+    return False
+
+
+def take_over(where: Path, mine: Open, go: Callable[[], bool], hide: Callable[[], None]) -> None:
+    """All a new build started from beside does once it has drawn: in place, then the app opened from there, watched
+    until that one has drawn (this window then goes: `hide`) and stayed open, else the old one is put back. Whatever
+    goes wrong, the app in place is opened, unless you'd closed this one before anything was changed (`go`)."""
+    closed = False
+    try:
+        if _took_over(where, mine, go, hide):
+            return
+    except Exception as exc:
+        note(f"not updated this time: {exc!r}")
+        closed = isinstance(exc, Busy) and not go()
+    if not closed:
+        _open(where, mine)
