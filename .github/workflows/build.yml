@@ -47,7 +47,9 @@ jobs:
             Get-Content "$env:LOCALAPPDATA\Mirage\app.log" -ErrorAction SilentlyContinue | Write-Host
             Get-Process Mirage* | Stop-Process -Force; exit 1
           }
-          Start-Process $got
+          # (as after Run is clicked on Windows' warning about a download: nobody is here to click it)
+          $run = [Diagnostics.ProcessStartInfo]::new($got); $run.UseShellExecute = $false
+          [Diagnostics.Process]::Start($run) | Out-Null
           Until "its window is open, from the programs folder" 60 { Get-Process Mirage* | Where-Object { $_.Path -eq $there -and $_.MainWindowTitle } }
           Until "the download is gone" 20 { -not (Test-Path $got) }
           Until "Windows lists it" 5 { (Get-ItemProperty $listed -ErrorAction SilentlyContinue).DisplayName }
