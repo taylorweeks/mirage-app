@@ -96,34 +96,33 @@ def private_file(path: Path, text: str) -> None:
 
 
 class Saved:
-    """The sign-in while the app is open, and the little that's remembered once it's closed (launcher.json): the
-    server's address, and an admin's key, which signs no one in without a code from their phone. Never the session, nor
-    a researcher's key, which is all it takes: closed, the app is signed out."""
+    """The sign-in while the app is open. All that's remembered once it's closed (launcher.json) is the server's
+    address: never a key or a session, so each opening asks for them."""
 
     def __init__(self) -> None:
         self.path = base() / "launcher.json"
         try:
-            self.data: dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
+            kept: dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            self.data = {}
-        self.left = str(self.data.pop("session", ""))  # an older app's, kept as it closed: to be ended (App.begin)
-        if self.left:
-            self.set()
-            if "key" not in self._kept():
-                self.data.pop("key", None)
+            kept = {}
+        self.left = str(kept.get("session") or "")  # an older app's, kept as it closed: to be ended (App.begin)
+        self.data: dict[str, Any] = {}
+        if hub := kept.get("hub"):
+            self.data["hub"] = hub
+        if kept.keys() - {"hub"}:  # (an older app's key and session, off the disk)
+            self._write()
 
     def get(self, name: str, default: Any = "") -> Any:
         return self.data.get(name, default)
 
     def set(self, **changes: Any) -> None:
+        hub = self.get("hub")
         self.data.update(changes)
-        if self._kept() != getattr(self, "_written", None):
-            self._written = self._kept()
-            private_file(self.path, json.dumps(self._written, indent=1))
+        if self.get("hub") != hub:
+            self._write()
 
-    def _kept(self) -> dict[str, Any]:
-        admin = self.data.get("role") == "admin"
-        return {k: self.data[k] for k in ("hub", *(("key", "role") if admin else ())) if self.data.get(k)}
+    def _write(self) -> None:
+        private_file(self.path, json.dumps({"hub": self.get("hub")}, indent=1))
 
     def forget(self) -> None:
         """Everything but the server's address: signing in to the same one again doesn't ask about it again."""

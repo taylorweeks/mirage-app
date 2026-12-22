@@ -52,6 +52,7 @@
   .split { display: grid; grid-template-columns: 1fr 7em; gap: 10px; }
   .file { color: var(--muted); font-size: 12px; margin: 6px 0 14px; word-break: break-all; }
   .key { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .secret { -webkit-text-security: disc; } /* (dots, but no password field: nothing offers to save it) */
   .server { font-size: 16px; font-weight: 600; margin: 0 0 6px; word-break: break-all; }
   .qr { display: block; margin: 12px 0; border-radius: 8px; background: #fff; padding: 6px; }
   .foot { margin-top: 18px; text-align: center; }
@@ -79,7 +80,7 @@ const SCREENS = {
   "sign-in": (v) => `
     <h1 class="alone">Sign in</h1>
     <form class="card" id="sign-in">
-      <label for="key">Key</label><input id="key" class="key" autocomplete="off" spellcheck="false" value="${esc(v.key)}" autofocus>
+      <label for="key">Key</label><input id="key" class="key secret" autocomplete="off" spellcheck="false" value="${esc(v.key)}" autofocus>
       <label for="code">Code from your authenticator (admins)</label><input id="code" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8">
       <button class="primary" type="submit"${v.busy ? " disabled" : ""}>${v.busy ? "Signing in…" : "Sign in"}</button>
       <p class="error" id="error">${esc(v.error)}</p>

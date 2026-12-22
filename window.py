@@ -78,7 +78,7 @@ class App:
         """The sign-in screen, every time the app opens. A session an older app kept as it closed is ended."""
         if self.saved.left:
             threading.Thread(target=sign_out, args=(self.saved.get("hub"), self.saved.left), daemon=True).start()
-        self.sign_in_screen(self.saved.get("key"))
+        self.sign_in_screen()
 
     def close(self) -> None:
         """The window closed: Mirage stopped (it gets its few seconds to save), then signed out."""
@@ -157,7 +157,7 @@ class App:
             try:
                 found = call(f"{hub}/hub/sign-in", {"key": key, "code": code})
                 if self.signing is attempt:
-                    self.saved.set(key=key, session=found["session"], name=found["name"], role=found["role"],
+                    self.saved.set(session=found["session"], name=found["name"], role=found["role"],
                                    expires=found["expires"])  # fmt: skip
                 answer("")
             except (ValueError, ConnectionError) as exc:
@@ -247,7 +247,7 @@ class App:
             except Refused as exc:  # the hub turned the session down: sign in again
                 if run == self.showing:
                     self.saved.set(session="")
-                    self.sign_in_screen(self.saved.get("key"), f"Sign in again: {exc}")
+                    self.sign_in_screen(error=f"Sign in again: {exc}")
                 return
             except Exception as exc:  # shown; tried again with Start again
                 stopped(f"Couldn't start Mirage: {exc}")
@@ -384,7 +384,7 @@ class Api:
         self._app.trust_server()
 
     def sign_in_screen(self, key: str = "") -> None:
-        self._app.sign_in_screen(str(key or self._app.saved.get("key")))
+        self._app.sign_in_screen(str(key or ""))
 
     def continue_sign_in(self) -> None:
         self._app.sign_in_screen(str(self._app.view.get("made_key", "")))
