@@ -1,0 +1,41 @@
+# Opens the built app from Downloads as a person does, and checks the copy it moves to opens (no release is made)
+name: Windows move check
+on:
+  push:
+    branches: [windows-move-check]
+permissions:
+  contents: read
+jobs:
+  move:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install "pyinstaller>=6.11" "segno>=1.6" certifi "pywebview==6.2.1"
+      - run: pyinstaller --onefile --windowed --name Mirage-Strategies --icon Mirage.ico --add-data "remote_access.sh;." --add-data "icon.png;." --add-data "launcher.html;." window.py
+      - shell: pwsh
+        run: |
+          $down = "$env:USERPROFILE\Downloads"; New-Item -ItemType Directory -Force $down | Out-Null
+          Copy-Item dist\Mirage-Strategies.exe $down
+          Set-Content "$down\Mirage-Strategies.exe" -Stream Zone.Identifier "[ZoneTransfer]`nZoneId=3"
+          function Look($when) {
+            Write-Host "== $when"
+            Get-CimInstance Win32_Process -Filter "Name like 'Mirage%' or Name like 'msedgewebview2%'" | Select-Object ProcessId, ParentProcessId, Name, ExecutablePath | Format-Table -AutoSize | Out-String -Width 220 | Write-Host
+            Get-Process Mirage* -ErrorAction SilentlyContinue | Select-Object Id, MainWindowTitle, Responding | Format-Table | Out-String | Write-Host
+          }
+          Start-Process "$down\Mirage-Strategies.exe"
+          foreach ($s in 5, 10, 15, 30) { Start-Sleep $s; Look "after $s more seconds" }
+          Write-Host "download still there:" (Test-Path "$down\Mirage-Strategies.exe")
+          $there = "$env:LOCALAPPDATA\Programs\Mirage Strategies"
+          Get-ChildItem $there -ErrorAction SilentlyContinue | Out-String | Write-Host
+          Get-Item "$there\Mirage-Strategies.exe" -Stream * -ErrorAction SilentlyContinue | Select-Object Stream, Length | Out-String | Write-Host
+          Get-ChildItem "$env:LOCALAPPDATA\Mirage" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName | Select-Object -First 20 | Out-String -Width 200 | Write-Host
+          Write-Host "== errors in the event log"
+          Get-WinEvent -FilterHashtable @{LogName='Application'; Level=1,2,3; StartTime=(Get-Date).AddMinutes(-4)} -ErrorAction SilentlyContinue | Select-Object -First 8 TimeCreated, ProviderName, Message | Format-List | Out-String -Width 220 | Write-Host
+          Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational'; StartTime=(Get-Date).AddMinutes(-4)} -ErrorAction SilentlyContinue | Select-Object -First 5 TimeCreated, Id, Message | Format-List | Out-String -Width 220 | Write-Host
+          Get-Process Mirage* -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 3
+          Write-Host "== opened from the programs folder, as from the Start menu"
+          Start-Process "$there\Mirage-Strategies.exe"; Start-Sleep 25; Look "25 seconds later"
