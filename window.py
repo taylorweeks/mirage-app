@@ -42,6 +42,7 @@ from mirage_app import (
     install,
     misplaced,
     move_in,
+    proves,
     read_key,
     server_name,
     set_up,
@@ -190,7 +191,9 @@ class App:
                 if waited := self.signing is attempt:
                     self.signing = None
                     if found:
-                        self.saved.set(**{k: found[k] for k in ("session", "name", "role", "expires")})
+                        self.saved.set(
+                            **{k: found[k] for k in ("session", "name", "role", "expires")}, proves=proves(key)
+                        )
             if not waited:
                 if found:  # (given up on meanwhile: signed in to nothing)
                     sign_out(hub, found["session"])
@@ -299,7 +302,7 @@ class App:
                     return
                 except Refused as exc:  # the hub turned the session down: sign in again
                     if run == self.showing:
-                        self.saved.set(session="")
+                        self.saved.set(session="", proves="")
                         self.sign_in_screen(error=f"Sign in again: {exc}")
                         self.end_mirage()
                         self.turn.let_go()

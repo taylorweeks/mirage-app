@@ -176,6 +176,12 @@ def read_key(key: str) -> tuple[str, str]:
     return address, secret
 
 
+def proves(key: str) -> str:
+    """A key's hash, all of it that's held while the app is open, in memory alone: it signs no one in, but proves to
+    the server that the key was typed here (mirage/hub.py: proof)."""
+    return hashlib.sha256(read_key(key)[1].encode()).hexdigest()
+
+
 def server_name(hub: str) -> str:
     """A hub's address as a person reads it: mirage-server.tail1234.ts.net."""
     return urllib.parse.urlsplit(hub).hostname or hub
@@ -500,7 +506,8 @@ def start(folder: Path, version: str, saved: Saved, port: int = PORT) -> subproc
     home.mkdir(parents=True, exist_ok=True)
     env = {**clean_env(), "MIRAGE_HOME": str(home), "MIRAGE_STRATEGIES_PATH": str(folder / "strategies"),
            "MIRAGE_ROLE": saved.get("role") or "researcher", "MIRAGE_HUB_URL": saved.get("hub"),
-           "MIRAGE_HUB_SESSION": saved.get("session"), "MIRAGE_VERSION": version, "MIRAGE_LAUNCHER": "1",
+           "MIRAGE_HUB_SESSION": saved.get("session"), "MIRAGE_HUB_KEY_HASH": saved.get("proves"),
+           "MIRAGE_HUB_NAME": saved.get("name"), "MIRAGE_VERSION": version, "MIRAGE_LAUNCHER": "1",
            "MIRAGE_PORT": str(port), "MIRAGE_TIED": "1", "PYTHONUNBUFFERED": "1",
            "PYTHONIOENCODING": "utf-8:replace"}  # fmt: skip
     path = home / "mirage.log"
