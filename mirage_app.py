@@ -510,7 +510,7 @@ def start(folder: Path, version: str, saved: Saved, port: int = PORT) -> subproc
     flags = NO_WINDOW if sys.platform == "win32" else 0
     with path.open("ab") as log:
         # (stdin: a pipe that closes with the app, however it ends: Mirage ends with it, MIRAGE_TIED)
-        return subprocess.Popen([str(_python()), "-m", "mirage", "--no-browser"], cwd=folder, env=env,
+        return subprocess.Popen([str(_python()), *STARTED], cwd=folder, env=env,
                                 stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
                                 creationflags=flags)  # fmt: skip
 
@@ -620,11 +620,19 @@ def _runs(pid: int) -> bool:
     return not _said_by("/bin/ps", "-o", "stat=", "-p", str(pid)).startswith("Z")
 
 
+STARTED = ("-m", "mirage", "--no-browser")  # how this app starts Mirage, and nothing else does (start)
+
+
+def _ours(command: str) -> bool:
+    """Whether a program was started by this app: with its own Python, or, where that shows as another (a Mac's
+    runs as Python.app, wherever it was started from), the way the app starts it."""
+    return str(base() / "venv").casefold() in command.casefold() or " ".join(STARTED) in command
+
+
 def end_leftover() -> None:
     """A Mirage of this app's still running from before (the app was killed, or an older one) is ended: it's still
     signed in. Another program that has the dashboard's port is left alone (free_port)."""
-    mine = str(base() / "venv").casefold()
-    ours = [pid for pid, command in _holding() if mine in command.casefold()] if _taken(PORT) else []
+    ours = [pid for pid, command in _holding() if _ours(command)] if _taken(PORT) else []
     for sign in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):  # (given time to save, then killed)
         for pid in (left := [p for p in ours if _runs(p) or sys.platform == "win32"]):
             with contextlib.suppress(OSError):
