@@ -22,10 +22,13 @@ import os
 import platform
 import re
 import shutil
+import signal
+import socket
 import ssl
 import stat
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -93,7 +96,9 @@ def private_file(path: Path, text: str) -> None:
 
 
 class Saved:
-    """What's remembered between starts: the key, the hub's address, the session and who it is (launcher.json)."""
+    """The sign-in while the app is open, and the little that's remembered once it's closed (launcher.json): the
+    server's address, and an admin's key, which signs no one in without a code from their phone. Never the session, nor
+    a researcher's key, which is all it takes: closed, the app is signed out."""
 
     def __init__(self) -> None:
         self.path = base() / "launcher.json"
@@ -101,13 +106,24 @@ class Saved:
             self.data: dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.data = {}
+        self.left = str(self.data.pop("session", ""))  # an older app's, kept as it closed: to be ended (App.begin)
+        if self.left:
+            self.set()
+            if "key" not in self._kept():
+                self.data.pop("key", None)
 
     def get(self, name: str, default: Any = "") -> Any:
         return self.data.get(name, default)
 
     def set(self, **changes: Any) -> None:
         self.data.update(changes)
-        private_file(self.path, json.dumps(self.data, indent=1))
+        if self._kept() != getattr(self, "_written", None):
+            self._written = self._kept()
+            private_file(self.path, json.dumps(self._written, indent=1))
+
+    def _kept(self) -> dict[str, Any]:
+        admin = self.data.get("role") == "admin"
+        return {k: self.data[k] for k in ("hub", *(("key", "role") if admin else ())) if self.data.get(k)}
 
     def forget(self) -> None:
         """Everything but the server's address: signing in to the same one again doesn't ask about it again."""
@@ -304,11 +320,80 @@ def start(folder: Path, version: str, saved: Saved) -> subprocess.Popen[bytes]:
     env = {**os.environ, "MIRAGE_HOME": str(home), "MIRAGE_STRATEGIES_PATH": str(folder / "strategies"),
            "MIRAGE_ROLE": saved.get("role"), "MIRAGE_HUB_URL": saved.get("hub"),
            "MIRAGE_HUB_SESSION": saved.get("session"), "MIRAGE_VERSION": version, "MIRAGE_LAUNCHER": "1",
-           "MIRAGE_PORT": str(PORT), "PYTHONUNBUFFERED": "1"}  # fmt: skip
+           "MIRAGE_PORT": str(PORT), "MIRAGE_TIED": "1", "PYTHONUNBUFFERED": "1"}  # fmt: skip
     log = (home / "mirage.log").open("ab")
     flags = NO_WINDOW if sys.platform == "win32" else 0
-    return subprocess.Popen([str(python), "-m", "mirage", "--no-browser"], cwd=folder, env=env, stdout=log,
-                            stderr=subprocess.STDOUT, creationflags=flags)  # fmt: skip
+    # (stdin: a pipe that closes with the app, however it ends: Mirage ends with it, MIRAGE_TIED)
+    return subprocess.Popen([str(python), "-m", "mirage", "--no-browser"], cwd=folder, env=env, stdin=subprocess.PIPE,
+                            stdout=log, stderr=subprocess.STDOUT, creationflags=flags)  # fmt: skip
+
+
+def end(process: subprocess.Popen[bytes]) -> None:
+    """Mirage stopped, what it has saved first: asked to, waited on, then killed."""
+    with contextlib.suppress(OSError):
+        if process.stdin is not None:
+            process.stdin.close()
+    for ask, seconds in ((lambda: None, 12.0 if sys.platform == "win32" else 0.0), (process.terminate, 20.0),
+                         (process.kill, 20.0)):  # fmt: skip
+        ask()  # (on Windows terminate is a kill, so it's given time to end by itself first)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=seconds)
+            return
+
+
+def _taken() -> bool:
+    """Whether a program on this computer has the dashboard's port."""
+    with socket.socket() as probe:
+        return probe.connect_ex(("127.0.0.1", PORT)) == 0
+
+
+def _holding() -> list[tuple[int, str]]:
+    """The programs that have the dashboard's port: each one's id, and the command it was started with."""
+    if sys.platform == "win32":
+        said = _powershell(
+            "Get-NetTCPConnection -State Listen -LocalPort $env:MIRAGE_PORTED -ErrorAction SilentlyContinue | "
+            "Select-Object -Unique -ExpandProperty OwningProcess | ForEach-Object { "
+            "$p = Get-CimInstance Win32_Process -Filter \"ProcessId=$_\"; "
+            "\"$_ $($p.ExecutablePath) $($p.CommandLine)\" }",
+            ported=str(PORT))  # fmt: skip
+        found = [line.partition(" ")[::2] for line in said.splitlines()]
+    else:
+        ids = _said_by(shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-t", f"-iTCP:{PORT}", "-sTCP:LISTEN").split()
+        found = [(i, _said_by("/bin/ps", "-ww", "-o", "command=", "-p", i)) for i in ids]
+    return [(int(i), command) for i, command in found if i.strip().isdigit()]
+
+
+def _said_by(*args: str) -> str:
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _runs(pid: int) -> bool:
+    if sys.platform == "win32":  # (stopped at once there: end_leftover)
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return not _said_by("/bin/ps", "-o", "stat=", "-p", str(pid)).startswith("Z")
+
+
+def end_leftover() -> None:
+    """A Mirage of this app's still running from before (the app was killed, or an older one) is ended: it has the
+    dashboard's port, and it's still signed in. Another program there is left alone, and said."""
+    ours = [pid for pid, command in _holding() if str(base()) in command and "mirage" in command] if _taken() else []
+    for sign in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):  # (given time to save, then killed)
+        for pid in (left := [p for p in ours if _runs(p) or sys.platform == "win32"]):
+            with contextlib.suppress(OSError):
+                os.kill(pid, sign)
+        until = time.monotonic() + 15
+        while left and (_taken() or any(_runs(p) for p in left)) and time.monotonic() < until:
+            time.sleep(0.2)
+    if _taken():
+        raise ConnectionError("another Mirage is open on this computer. Close it (or restart the computer), then click "
+                              "Start again")  # fmt: skip
 
 
 def answering() -> bool:

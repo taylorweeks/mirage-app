@@ -32,6 +32,8 @@ from mirage_app import (
     box,
     bundled,
     call,
+    end,
+    end_leftover,
     install,
     misplaced,
     move_in,
@@ -73,11 +75,16 @@ class App:
         self.server: tuple[str, str, Path] | None = None
 
     def begin(self) -> None:
-        """Signed in (a session good for another hour): Mirage started at once; else the sign-in screen."""
-        if self.saved.get("session") and self.saved.get("expires", 0) > time.time() + 3600:
-            self.start_mirage()
-        else:
-            self.sign_in_screen(self.saved.get("key"))
+        """The sign-in screen, every time the app opens. A session an older app kept as it closed is ended."""
+        if self.saved.left:
+            threading.Thread(target=sign_out, args=(self.saved.get("hub"), self.saved.left), daemon=True).start()
+        self.sign_in_screen(self.saved.get("key"))
+
+    def close(self) -> None:
+        """The window closed: Mirage stopped (it gets its few seconds to save), then signed out."""
+        self.showing += 1
+        self.end_mirage()
+        sign_out(self.saved.get("hub"), self.saved.get("session"))
 
     # what's shown ------------------------------------------------------------------------------------------------
 
@@ -215,6 +222,7 @@ class App:
                 folder, version = install(self.saved.get("hub"), self.saved.get("session"), say)
                 if run != self.showing:
                     return
+                end_leftover()
                 say("Starting Mirage")
                 process = self.mirage = start(folder, version, self.saved)
                 for _ in range(600):
@@ -246,18 +254,13 @@ class App:
                 return
 
     def end_mirage(self) -> None:
-        """The running Mirage stopped and waited on (up to 20 s, then killed). Never from the window's own thread
-        while the window is shown: it would freeze while Mirage saves what it has."""
+        """The running Mirage stopped and waited on (end). Never from the window's own thread while the window is
+        shown: it would freeze while Mirage saves what it has."""
         with self.ending:
             process = self.mirage
             if process is None or process.poll() is not None:
                 return
-            process.terminate()
-            try:
-                process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            end(process)
 
     # setting a server up ---------------------------------------------------------------------------------------
 
@@ -522,8 +525,7 @@ def main() -> None:
         run_window(app, base() / "window")
     except Exception as exc:  # (Windows without Edge's web view: rare, but said rather than nothing)
         missing(exc)
-    app.showing += 1  # the window closed: Mirage stopped (it gets its few seconds to save)
-    app.end_mirage()
+    app.close()
 
 
 def missing(exc: Exception) -> None:
