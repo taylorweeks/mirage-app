@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mirage Strategies</title>
 <!-- The app's own screens (window.py): signing in, Mirage starting or stopped, and setting a server up. Mirage itself
-     then opens in this same window. Each screen is drawn from the app's state (window.pywebview.api.poll). -->
+     then opens in this same window. Each screen is drawn from the app's state (poll). -->
 <style>
   :root {
     color-scheme: light dark;
@@ -52,6 +52,7 @@
   .split { display: grid; grid-template-columns: 1fr 7em; gap: 10px; }
   .file { color: var(--muted); font-size: 12px; margin: 6px 0 14px; word-break: break-all; }
   .key { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .server { font-size: 16px; font-weight: 600; margin: 0 0 6px; word-break: break-all; }
   .qr { display: block; margin: 12px 0; border-radius: 8px; background: #fff; padding: 6px; }
   .foot { margin-top: 18px; text-align: center; }
   hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
@@ -64,7 +65,9 @@
 </main>
 <script>
 "use strict";
-const api = () => window.pywebview.api;
+const PASS = "{pass}"; // (put in by window.py's launcher_html: only the app's own screens have it, never Mirage's pages)
+const OWN = new Proxy({}, { get: (_, name) => (...args) => window.pywebview.api.own(PASS, name, args) });
+const api = () => OWN;
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 let seen = -1;
 let view = {};
@@ -82,6 +85,16 @@ const SCREENS = {
       <p class="error" id="error">${esc(v.error)}</p>
     </form>
     <p class="foot"><button class="link" type="button" data-do="setup_screen">Set up a server</button></p>`,
+  server: (v) => `
+    <h1 class="alone">Is this your server?</h1>
+    <div class="card">
+      <p class="server">${esc(v.server)}</p>
+      <p class="sub">Mirage installs from it. Not sure? Ask whoever gave you the key.</p>
+      <div class="row">
+        <button class="primary" type="button" data-do="trust_server">Yes, connect</button>
+        <button type="button" data-do="sign_in_screen">Back</button>
+      </div>
+    </div>`,
   starting: (v) => `
     <h1>${esc(v.name ? `Hi, ${v.name.split(" ")[0]}` : "Mirage")}</h1><p class="sub">${esc(v.role === "admin" ? "Admin" : "Researcher")}</p>
     <div class="card">
@@ -131,7 +144,7 @@ const SCREENS = {
 
 function draw(v) {
   view = v;
-  const shape = JSON.stringify([v.screen, v.busy, v.state, v.error, v.login, v.pem, v.made_key, v.screen === "sign-in" ? "" : v.status]);
+  const shape = JSON.stringify([v.screen, v.busy, v.state, v.error, v.login, v.pem, v.made_key, v.server, v.screen === "sign-in" ? "" : v.status]);
   if (shape !== drawn) {
     const keep = { key: document.getElementById("key")?.value, code: document.getElementById("code")?.value,
       host: document.getElementById("host")?.value, user: document.getElementById("user")?.value,
@@ -177,7 +190,7 @@ document.addEventListener("click", (e) => {
     ? [document.getElementById("key")?.value ?? view.key ?? ""] : [];
   api()[b.dataset.do](...extra);
 });
-const begin = () => { if (!polling && window.pywebview?.api?.poll) { polling = true; poll(); } };
+const begin = () => { if (!polling && window.pywebview?.api?.own) { polling = true; poll(); } };
 window.addEventListener("pywebviewready", begin);
 begin();
 </script>

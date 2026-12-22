@@ -2,12 +2,13 @@
 Mac) and one key to paste.
 
 It holds no Mirage code. Signed in with a person's key (made on the server's Settings > People: mirage/hub.py), it
-downloads Mirage from that server, installs it with its own Python (uv), starts it and opens it in the browser, and
+downloads Mirage from that server, installs it with its own Python (uv), starts it and shows it in its window, and
 installs each newer version the server hands out. An admin also types the code from their authenticator app.
 Admins can set a new server up from here too ("Set up a server"), with the key file AWS gave them.
 
-Only the standard library, plus segno for the QR code shown after setting a server up. Built by
-.github/workflows/launcher.yml into a single file with PyInstaller.
+Only the standard library, certifi's certificates and segno for the QR code shown after setting a server up
+(window.py: the window, with pywebview). Built into a single file with PyInstaller by build.yml, which runs in the
+app's public repository.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import stat
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -65,6 +67,7 @@ def _certificates() -> ssl.SSLContext:
 TLS = _certificates()
 LOGIN = re.compile(r"https://login\.tailscale\.com/\S+")
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW: no console window flashes up on Windows
+DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP: it outlives the app
 
 
 def base() -> Path:
@@ -107,8 +110,12 @@ class Saved:
         private_file(self.path, json.dumps(self.data, indent=1))
 
     def forget(self) -> None:
+        """Everything but the server's address: signing in to the same one again doesn't ask about it again."""
+        hub = self.get("hub")
         self.data = {}
         self.path.unlink(missing_ok=True)
+        if hub:
+            self.set(hub=hub)
 
 
 # A key's server: a Tailscale Funnel address (https://<server>.<tailnet>.ts.net:<port>), or this computer (a test)
@@ -129,6 +136,11 @@ def read_key(key: str) -> tuple[str, str]:
     if not HUB_ADDRESS.match(address):  # (a made-up key can't send the app to another site to install from)
         raise ValueError("That key's server isn't a Mirage server's address: ask your admin for a new key")
     return address, secret
+
+
+def server_name(hub: str) -> str:
+    """A hub's address as a person reads it: mirage-server.tail1234.ts.net."""
+    return urllib.parse.urlsplit(hub).hostname or hub
 
 
 class Refused(ValueError):
@@ -160,12 +172,23 @@ def call(url: str, body: dict[str, Any] | None = None, session: str = "", timeou
         ) from exc
 
 
+def sign_out(hub: str, session: str) -> None:
+    """The hub told this session is over, so a copy of it is no use to anyone (else it lasts days: hub.py). Best
+    effort: signed out here either way."""
+    if session:
+        with contextlib.suppress(ValueError, OSError):  # (over already, or the server out of reach)
+            call(f"{hub}/hub/sign-out", {}, session, timeout=10)
+
+
 def download(url: str, dest: Path, session: str = "") -> None:
     headers = {"Authorization": f"Bearer {session}"} if session else {}
     part = dest.with_name(dest.name + ".part")
     asked = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(asked, timeout=600, context=TLS) as r, part.open("wb") as f:
         shutil.copyfileobj(r, f, 1 << 20)
+        whole = r.headers.get("Content-Length")
+        if whole is not None and f.tell() != int(whole):
+            raise ConnectionError("The download was cut off: check your internet connection, then open Mirage again")
     part.replace(dest)
 
 
@@ -227,12 +250,20 @@ def install(hub: str, session: str, say: Any) -> tuple[Path, str]:
         say("Downloading Mirage")
         apps.mkdir(parents=True, exist_ok=True)
         archive = apps / f"{version[:12]}.zip"
-        download(f"{hub}/hub/app.zip", archive, session)
         staging = apps / f"{version[:12]}.unpacking"
         shutil.rmtree(staging, ignore_errors=True)
-        with zipfile.ZipFile(archive) as z:
-            z.extractall(staging)
-        archive.unlink(missing_ok=True)
+        try:
+            download(f"{hub}/hub/app.zip", archive, session)
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(staging)
+        except (OSError, zipfile.BadZipFile):  # (cut off, or no room on the disk: the installed one is whole)
+            found = installed()
+            if found is None:
+                raise
+            say("The newest Mirage couldn't be downloaded: starting the one installed here")
+            return found
+        finally:
+            archive.unlink(missing_ok=True)
         staging.replace(folder)
     tool = uv()
     venv = base() / "venv"
@@ -348,18 +379,102 @@ def _place_mac(bundle: Path) -> Path | None:
     return None
 
 
-def _shortcuts(exe: Path) -> None:
-    """Start menu and desktop shortcuts to the app (Windows)."""
-    script = (
+LISTED = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MirageStrategies"  # Installed apps' entry
+SETTLED = "windows-app.txt"  # in the app's folder: the copy that has its shortcuts and its place in Installed apps
+
+
+def _powershell(script: str, **given: str) -> str:
+    """What a PowerShell script printed ("" when it failed); `given` in its environment, so no path is ever read as
+    part of the script."""
+    args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
+    env = {**os.environ, **{f"MIRAGE_{k.upper()}": v for k, v in given.items()}}
+    try:
+        return subprocess.run(args, env=env, capture_output=True, text=True, timeout=60,
+                              creationflags=NO_WINDOW).stdout or ""  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def settle(exe: Path) -> None:
+    """The app's Start menu and desktop shortcuts, and its entry in Windows' Installed apps (with Uninstall)."""
+    _powershell(
         "$w = New-Object -ComObject WScript.Shell; "
         "foreach ($d in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) { "
         "$s = $w.CreateShortcut((Join-Path $d ($env:MIRAGE_NAME + '.lnk'))); $s.TargetPath = $env:MIRAGE_EXE; "
-        "$s.WorkingDirectory = (Split-Path $env:MIRAGE_EXE); $s.Save() }"
-    )
-    env = {**os.environ, "MIRAGE_NAME": APP, "MIRAGE_EXE": str(exe)}
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
-        subprocess.run(args, env=env, capture_output=True, timeout=60, creationflags=NO_WINDOW)
+        "$s.WorkingDirectory = (Split-Path $env:MIRAGE_EXE); $s.Save() }; "
+        "New-Item -Force $env:MIRAGE_LISTED | Out-Null; $q = '\"' + $env:MIRAGE_EXE + '\"'; "
+        "$e = @{DisplayName = $env:MIRAGE_NAME; Publisher = $env:MIRAGE_NAME; DisplayIcon = $env:MIRAGE_EXE; "
+        "InstallLocation = (Split-Path $env:MIRAGE_EXE); UninstallString = $q + ' --uninstall'; "
+        "QuietUninstallString = $q + ' --uninstall --quiet'}; "
+        "foreach ($k in $e.Keys) { Set-ItemProperty $env:MIRAGE_LISTED $k $e[$k] }; "
+        "foreach ($k in 'NoModify', 'NoRepair') { Set-ItemProperty $env:MIRAGE_LISTED $k 1 -Type DWord }; "
+        "Set-ItemProperty $env:MIRAGE_LISTED EstimatedSize -Type DWord "
+        "([int]((Get-Item $env:MIRAGE_EXE).Length / 1KB))",
+        name=APP, exe=str(exe), listed=LISTED,
+    )  # fmt: skip
+    with contextlib.suppress(OSError):
+        (base() / SETTLED).write_text(str(exe), encoding="utf-8")
+
+
+def settled() -> bool:
+    """Whether this copy has its shortcuts and its entry (one moved in by an older version has no entry)."""
+    try:
+        return (base() / SETTLED).read_text(encoding="utf-8") == str(Path(sys.executable).resolve())
+    except OSError:
+        return False
+
+
+def _others(exe: Path, stop_hidden: bool = False) -> int:
+    """How many other copies of the app at `exe` are open. `stop_hidden`: when none of them shows a window (one that
+    failed as it opened runs on unseen, and holds its file), they're ended first."""
+    said = _powershell(
+        "$own = $env:MIRAGE_OWN.Split(' '); "
+        "$p = @(Get-Process | Where-Object { $_.Path -eq $env:MIRAGE_EXE -and $own -notcontains $_.Id });"
+        " if ($env:MIRAGE_STOP -and -not ($p | Where-Object { $_.MainWindowHandle -ne 0 })) "
+        "{ $p | Stop-Process -Force; Start-Sleep 1; $p = @() }; $p.Count",
+        exe=str(exe), own=f"{os.getpid()} {os.getppid()}", stop="1" if stop_hidden else "",
+    )  # fmt: skip
+    return int(said.strip() or 0) if said.strip().isdigit() else 0
+
+
+def box(text: str, buttons: int = 0) -> int:
+    """A Windows message box: which button was clicked (1 OK, 2 Cancel, 6 Yes, 7 No)."""
+    import ctypes
+
+    return int(ctypes.windll.user32.MessageBoxW(0, text, APP, buttons | 0x10000))  # pyright: ignore
+
+
+def uninstall(quiet: bool = False) -> None:
+    """Uninstall, from Windows' Installed apps: the shortcuts, the entry and the app itself go; what's kept on this
+    computer (strategies, backtests, recordings, the sign-in) only when you say so. The server is never touched."""
+    exe = Path(sys.executable).resolve()
+    everything = False
+    if not quiet:
+        while _others(exe, stop_hidden=True):
+            if box("Close Mirage first, then click Retry.", 0x5 | 0x30) != 4:  # (Retry, Cancel)
+                return
+        answer = box("Also delete the strategies, backtests, recordings and sign-in on this computer?\n\n"
+                     "Yes: delete them\nNo: uninstall and keep them\n\nYour server isn't affected.",
+                     0x3 | 0x20 | 0x100)  # (Yes, No, Cancel; No unless you choose)  # fmt: skip
+        if answer not in (6, 7):
+            return
+        everything = answer == 6
+    _powershell(
+        "foreach ($d in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) { "
+        "Remove-Item (Join-Path $d ($env:MIRAGE_NAME + '.lnk')) -ErrorAction SilentlyContinue }; "
+        "Remove-Item $env:MIRAGE_LISTED -Recurse -ErrorAction SilentlyContinue",
+        name=APP, listed=LISTED,
+    )  # fmt: skip
+    (base() / SETTLED).unlink(missing_ok=True)
+    mine = base()
+    if everything:
+        shutil.rmtree(mine, ignore_errors=True)
+    if exe.parent == home_of_apps().resolve():  # (its own folder, holding only itself), once this has closed
+        subprocess.Popen(f'cmd /c ping -n 4 127.0.0.1 >nul & rmdir /s /q "{exe.parent}"', close_fds=True,
+                         cwd=os.environ.get("SYSTEMROOT"), creationflags=NO_WINDOW | DETACHED)  # fmt: skip
+    if not quiet:
+        box("Mirage is uninstalled." + (f"\n\nSome files in {mine} were in use: delete that folder yourself."
+                                        if everything and mine.exists() else ""))  # fmt: skip
 
 
 def move_in() -> bool:
@@ -385,16 +500,19 @@ def move_in() -> bool:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(exe, fresh)
+        with contextlib.suppress(OSError):  # opened once already (you allowed it): the copy opens without asking again
+            os.remove(f"{fresh}:Zone.Identifier")
+        if target.exists():
+            _others(target, stop_hidden=True)
         os.replace(fresh, target)  # (refused while the one there is open: this copy then stays where it is)
     except OSError:
         with contextlib.suppress(OSError):
             fresh.unlink()
         return False
-    _shortcuts(target)
-    detached = 0x00000008 | 0x00000200  # DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP
-    subprocess.Popen([str(target)], env=_fresh_env(), creationflags=detached, close_fds=True)
+    settle(target)
+    subprocess.Popen([str(target)], env=_fresh_env(), creationflags=DETACHED, close_fds=True)
     # The download, deleted once this copy has closed
-    subprocess.Popen(f'cmd /c ping -n 4 127.0.0.1 >nul & del /f /q "{exe}"', creationflags=NO_WINDOW | detached,
+    subprocess.Popen(f'cmd /c ping -n 4 127.0.0.1 >nul & del /f /q "{exe}"', creationflags=NO_WINDOW | DETACHED,
                      close_fds=True)  # fmt: skip
     return True
 

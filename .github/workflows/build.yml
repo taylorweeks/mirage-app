@@ -8,7 +8,7 @@ on:
     branches: [main]
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read # (only the release job may write: the builds run other people's code)
 concurrency:
   group: build
   cancel-in-progress: true
@@ -16,11 +16,13 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
-      - run: pip install "pyinstaller>=6.11" "segno>=1.6" certifi "pywebview==6.2.1"
+      - run: pip install "pyinstaller==6.22.3" "segno==1.6.6" "certifi==2026.11.20" "pywebview==6.2.1"
       - run: pyinstaller --onefile --windowed --name Mirage-Strategies --icon Mirage.ico --add-data "remote_access.sh;." --add-data "icon.png;." --add-data "launcher.html;." window.py
       # the built app opened for real: its window, its screens, and a page like Mirage's in it (window.py self_test)
       - shell: pwsh
@@ -29,18 +31,47 @@ jobs:
           $p = Start-Process -FilePath dist\Mirage-Strategies.exe -ArgumentList "--self-test", "$env:RUNNER_TEMP\self-test.json" -Wait -PassThru
           Get-Content "$env:RUNNER_TEMP\self-test.json"
           if ($p.ExitCode -ne 0) { exit 1 }
-      - uses: actions/upload-artifact@v4
+      # opened from Downloads as a person does: it moves in, its window opens from there, Windows lists it, and it uninstalls
+      - shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $down = "$env:RUNNER_TEMP\Downloads"; New-Item -ItemType Directory -Force $down | Out-Null
+          $got = "$down\Mirage-Strategies.exe"; $there = "$env:LOCALAPPDATA\Programs\Mirage Strategies\Mirage-Strategies.exe"
+          $listed = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MirageStrategies"
+          Copy-Item dist\Mirage-Strategies.exe $got
+          Set-Content $got -Stream Zone.Identifier "[ZoneTransfer]`nZoneId=3"
+          function Until($what, $seconds, $check) {
+            for ($i = 0; $i -lt $seconds; $i++) { if (& $check) { Write-Host "ok: $what (${i}s)"; return }; Start-Sleep 1 }
+            Write-Host "FAILED: $what"
+            Get-Process Mirage* | Select-Object Id, Path, MainWindowTitle | Format-Table | Out-String -Width 200 | Write-Host
+            Get-Content "$env:LOCALAPPDATA\Mirage\app.log" -ErrorAction SilentlyContinue | Write-Host
+            Get-Process Mirage* | Stop-Process -Force; exit 1
+          }
+          Start-Process $got
+          Until "its window is open, from the programs folder" 60 { Get-Process Mirage* | Where-Object { $_.Path -eq $there -and $_.MainWindowTitle } }
+          Until "the download is gone" 20 { -not (Test-Path $got) }
+          Until "Windows lists it" 5 { (Get-ItemProperty $listed -ErrorAction SilentlyContinue).DisplayName }
+          Until "it's on the desktop" 5 { Test-Path "$([Environment]::GetFolderPath('Desktop'))\Mirage Strategies.lnk" }
+          Get-Process Mirage* | Stop-Process -Force; Start-Sleep 2
+          Start-Process ([Environment]::GetFolderPath('Desktop') + "\Mirage Strategies.lnk")
+          Until "it opens from its shortcut" 40 { Get-Process Mirage* | Where-Object { $_.MainWindowTitle } }
+          Get-Process Mirage* | Stop-Process -Force; Start-Sleep 2
+          Start-Process $there -ArgumentList "--uninstall", "--quiet"
+          Until "it's uninstalled" 40 { -not (Test-Path (Split-Path $there)) -and -not (Test-Path $listed) }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows
           path: dist/Mirage-Strategies.exe
   mac:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
-      - run: pip install "pyinstaller>=6.11" "segno>=1.6" certifi "pywebview==6.2.1"
+      - run: pip install "pyinstaller==6.22.3" "segno==1.6.6" "certifi==2026.11.20" "pywebview==6.2.1"
       - run: pyinstaller --windowed --name "Mirage Strategies" --icon Mirage.icns --add-data "remote_access.sh:." --add-data "icon.png:." --add-data "launcher.html:." window.py
       # the built app opened for real: its window, its screens, and a page like Mirage's in it (window.py self_test)
       - timeout-minutes: 5
@@ -48,15 +79,17 @@ jobs:
           "dist/Mirage Strategies.app/Contents/MacOS/Mirage Strategies" --self-test "$RUNNER_TEMP/self-test.json"
           cat "$RUNNER_TEMP/self-test.json"
       - run: hdiutil create -volname "Mirage Strategies" -srcfolder "dist/Mirage Strategies.app" -ov -format UDZO Mirage-Strategies.dmg
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mac
           path: Mirage-Strategies.dmg
   release:
     needs: [windows, mac]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
