@@ -732,6 +732,29 @@ def _fresh_env() -> dict[str, str]:
     return env
 
 
+def to_disk(path: Path) -> None:
+    """A file, or a folder's files, really on the disk: a power cut after it's given its name never leaves it empty."""
+    files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file() and not p.is_symlink()]
+    for file in files:
+        with file.open("rb+" if sys.platform == "win32" else "rb") as f:
+            os.fsync(f.fileno())
+    if sys.platform == "darwin":
+        import fcntl
+
+        with files[0].open("rb") as f, contextlib.suppress(OSError):  # (a disk that can't)
+            fcntl.fcntl(f.fileno(), 51)  # (F_FULLFSYNC: the disk's own cache too)
+
+
+def swap(a: Path, b: Path) -> None:
+    """Two folders' names changed over in one step (a Mac's disk does; renaming one, then the other, could be cut
+    between the two)."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renamex_np(os.fsencode(a), os.fsencode(b), 2):  # (RENAME_SWAP)
+        raise OSError(ctypes.get_errno(), "couldn't change the app over")
+
+
 def _place_mac(bundle: Path) -> Path | None:
     """Copies the app into Applications (yours, when the Mac's needs an admin), replacing an older one."""
     for apps in (Path("/Applications"), Path.home() / "Applications"):
@@ -744,15 +767,13 @@ def _place_mac(bundle: Path) -> Path | None:
             # Opened once already (you allowed it): the copy opens without asking again
             subprocess.run(["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(fresh)], capture_output=True,
                            timeout=60)  # fmt: skip
+            to_disk(fresh)
             shutil.rmtree(old, ignore_errors=True)
             if place.exists():
-                place.rename(old)
-            try:
+                swap(fresh, place)
+                fresh.rename(old)
+            else:
                 fresh.rename(place)
-            except OSError:  # (the one that was there goes back)
-                if old.exists():
-                    old.rename(place)
-                raise
         except (OSError, subprocess.SubprocessError):
             shutil.rmtree(fresh, ignore_errors=True)
             continue
@@ -851,6 +872,8 @@ def uninstall(quiet: bool = False) -> None:
     )  # fmt: skip
     (base() / SETTLED).unlink(missing_ok=True)
     mine = base()
+    shutil.rmtree(mine / "update", ignore_errors=True)
+    (mine / IN_PLACE).unlink(missing_ok=True)
     if everything:
         shutil.rmtree(mine, ignore_errors=True)
     if exe.parent == home_of_apps().resolve():  # (its own folder, holding only itself), once this has closed
@@ -861,17 +884,32 @@ def uninstall(quiet: bool = False) -> None:
                                         if everything and mine.exists() else ""))  # fmt: skip
 
 
-def move_in() -> bool:
+IN_PLACE = "in-place.txt"  # in the app's folder: the number of the build where apps belong, once it has opened there
+
+
+def newer_there(number: int, target: Path) -> bool:
+    """Whether the app where apps belong is a newer build than this one, `number` (an old download opened again)."""
+    try:
+        return target.exists() and int((base() / IN_PLACE).read_text(encoding="utf-8")) > number > 0
+    except (OSError, ValueError):
+        return False
+
+
+def move_in(number: int = 0, alone: Callable[[], bool] = lambda: True) -> bool:
     """Moves the app where apps belong and opens it from there: into Applications on a Mac (the download then
     ejects), into your programs folder on Windows with Start menu and desktop shortcuts (the download is then
     deleted). True: the moved copy is opening, so this one closes. False: it stays where it is (already in place,
-    or the move couldn't be made, e.g. the copy there is open)."""
+    or the move couldn't be made, e.g. another copy is open: `alone`). A newer build there than this one (`number`)
+    is opened as it is."""
     if not misplaced():
         return False
     exe = Path(sys.executable).resolve()
     if sys.platform == "darwin":
         bundle = _bundle(exe)
-        place = _place_mac(bundle) if bundle else None
+        if bundle is None or not alone():
+            return False
+        homes = (Path("/Applications") / bundle.name, Path.home() / "Applications" / bundle.name)
+        place = next((p for p in homes if newer_there(number, p)), None) or _place_mac(bundle)
         if place is None:
             return False
         subprocess.Popen(["/usr/bin/open", "-n", str(place)], env=_fresh_env())
@@ -881,13 +919,19 @@ def move_in() -> bool:
         return True
     target = home_of_apps() / WINDOWS_EXE
     fresh = target.with_name(target.name + ".new")
+    if target.exists():
+        _others(target, stop_hidden=True)
+    if not alone():
+        return False
+    if newer_there(number, target):
+        subprocess.Popen([str(target)], env=_fresh_env(), creationflags=DETACHED, close_fds=True)
+        return True
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(exe, fresh)
+        to_disk(fresh)
         with contextlib.suppress(OSError):  # opened once already (you allowed it): the copy opens without asking again
             os.remove(f"{fresh}:Zone.Identifier")
-        if target.exists():
-            _others(target, stop_hidden=True)
         held(
             lambda: os.replace(fresh, target)
         )  # (refused while the one there is open: this copy then stays where it is)

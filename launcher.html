@@ -85,7 +85,11 @@ const SCREENS = {
       <button class="primary" type="submit"${v.busy ? " disabled" : ""}>${v.busy ? "Signing in…" : "Sign in"}</button>
       <p class="error" id="error">${esc(v.error)}</p>
     </form>
-    <p class="foot"><button class="link" type="button" data-do="setup_screen">Set up a server</button></p>`,
+    <p class="foot"><button class="link" type="button" data-do="setup_screen">Set up a server</button></p>
+    ${v.newer ? '<p class="foot">A newer app is out. <button class="link" type="button" data-do="download_app">Download</button></p>' : ""}`,
+  updating: () => `
+    <h1 class="alone">Updating…</h1>
+    <div class="bar"><i></i></div>`,
   server: (v) => `
     <h1 class="alone">Is this your server?</h1>
     <div class="card">
@@ -145,7 +149,7 @@ const SCREENS = {
 
 function draw(v) {
   view = v;
-  const shape = JSON.stringify([v.screen, v.busy, v.state, v.error, v.login, v.pem, v.made_key, v.server, v.screen === "sign-in" ? "" : v.status]);
+  const shape = JSON.stringify([v.screen, v.busy, v.state, v.error, v.login, v.pem, v.made_key, v.server, v.newer, v.screen === "sign-in" ? "" : v.status]);
   if (shape !== drawn) {
     const keep = { key: document.getElementById("key")?.value, code: document.getElementById("code")?.value,
       host: document.getElementById("host")?.value, user: document.getElementById("user")?.value,
@@ -170,7 +174,7 @@ function draw(v) {
 async function poll() {
   try {
     const got = await api().poll(seen);
-    if (got) { seen = got.version; draw(got.view); }
+    if (got) { draw(got.view); seen = got.version; } // (in this order: a build whose screens don't draw never says so)
   } catch { /* the next poll tries again */ }
   setTimeout(poll, 250);
 }

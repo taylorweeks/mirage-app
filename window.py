@@ -20,6 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+import updates
 import webview
 from mirage_app import (
     APP,
@@ -96,6 +97,8 @@ class App:
         self.mirage: subprocess.Popen[bytes] | None = None
         self.showing = 0  # which start of Mirage the window shows now: a stopped one's news is ignored
         self.closed = False
+        self.drawn = threading.Event()  # its own screens have drawn, once
+        self.newer = False  # a newer app is out that can't be put in place here
         self.leaves = ""  # what closing leaves unsold, in words (says_as_it_closes)
         self.trades = ""  # the run Mirage has going on this computer ("wet", "dry"), as last heard
         self.quits: Any = None  # (a Mac's watch for Quit, kept: close_as_it_quits)
@@ -156,7 +159,7 @@ class App:
         with self.lock:
             if seen == self.version:
                 return None
-            return {"version": self.version, "view": {**self.view, "details": self.details}}
+            return {"version": self.version, "view": {**self.view, "details": self.details, "newer": self.newer}}
 
     def to_launcher(self, again: bool = False) -> None:
         """The app's own screens back in the window (Mirage restarting, stopped, or signed out). `again`: even when
@@ -544,6 +547,8 @@ class Api:
         self._app = app
 
     def poll(self, seen: int) -> dict[str, Any] | None:
+        if int(seen) > 0:  # (it has drawn what it was told)
+            self._app.drawn.set()
         return self._app.poll(int(seen))
 
     def sign_in(self, key: str, code: str = "") -> None:
@@ -582,6 +587,9 @@ class Api:
 
     def new_admin(self) -> None:
         self._app.new_admin()
+
+    def download_app(self) -> None:
+        webbrowser.open(updates.RELEASES)
 
     def tailscale_login(self) -> None:
         if login := self._app.view.get("login"):
@@ -651,8 +659,9 @@ LOOKS: dict[str, Any] = {"width": 1360, "height": 880, "min_size": (480, 520), "
                          "background_color": "#0a0a0b", "confirm_close": True}  # fmt: skip
 
 
-def run_window(app: App, storage: Path, work: Callable[[], None] | None = None) -> None:
-    """The window, until it's closed (the build's own check opens this very one: self_test)."""
+def run_window(app: App, storage: Path, work: Callable[[], None] | None = None, quiet: bool = False) -> None:
+    """The window, until it's closed (the build's own check opens this very one: self_test). `quiet`: not opening is
+    said by how the program ends alone."""
     webview.settings["ALLOW_DOWNLOADS"] = True  # (reports, results, backups: each to where you choose)
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True  # (an exchange's page opens in your browser)
     storage.mkdir(parents=True, exist_ok=True)
@@ -661,7 +670,8 @@ def run_window(app: App, storage: Path, work: Callable[[], None] | None = None) 
 
     def watch() -> None:
         if not shown.wait(OPENS_SECONDS):
-            missing(RuntimeError(f"it didn't open: {base() / LOG} says more"))
+            if not quiet:
+                missing(RuntimeError(f"it didn't open: {base() / LOG} says more"))
             os._exit(1)
 
     threading.Thread(target=watch, daemon=True).start()
@@ -688,8 +698,59 @@ class Log(io.TextIOWrapper):
 def keep_log() -> None:
     """What the app prints, its errors above all, kept in LOG: built for Windows it has nowhere to print to."""
     if getattr(sys, "frozen", False) and sys.stderr is None:
+        mode = "ab" if {updates.UPDATE, updates.AS_IS} & set(sys.argv) else "wb"  # (one opening, in a few steps)
         with contextlib.suppress(OSError):
-            sys.stdout = sys.stderr = Log((base() / LOG).open("wb"), encoding="utf-8", line_buffering=True)
+            sys.stdout = sys.stderr = Log((base() / LOG).open(mode), encoding="utf-8", line_buffering=True)
+
+
+def keep_current(app: App) -> None:
+    """Newer builds of the app downloaded as they come out, for its next opening (updates.py): never while a run trades,
+    whose orders need the connection. What goes wrong is no one's to fix: asked again later."""
+    while not app.closed:
+        while app.trades:
+            time.sleep(30)
+        try:
+            app.newer = updates.look(lambda: not app.closed and not app.trades)
+            app.change()
+        except InterruptedError:
+            continue
+        except Exception as exc:
+            print(f"No update: {exc!r}", file=sys.stderr)
+        time.sleep(updates.EVERY_SECONDS)
+
+
+def has_drawn(app: App) -> bool:
+    """Waits until the window has drawn the app's screens: False when it's closed before that."""
+    while not app.drawn.wait(0.2):
+        if app.window.events.closed.is_set():
+            return False
+    return True
+
+
+def take_over(app: App, where: Path, mine: updates.Open) -> None:
+    """This is a new build, started from beside by the app it replaces (updates.try_newer): once it has drawn its
+    sign-in it takes that one's place, and opens from there."""
+    if not has_drawn(app):
+        return updates.say(updates.CLOSED)
+    app.show(screen="updating")
+    closed = app.window.events.closed
+
+    def hide() -> None:
+        if not closed.is_set():
+            app.window.destroy()
+
+    try:
+        updates.take_over(where, mine, lambda: not closed.is_set(), hide)
+    finally:
+        hide()
+
+
+def settle_in(app: App, mine: updates.Open) -> None:
+    """The app opened from its place says that it has drawn, then that it has stayed open (updates.take_over)."""
+    if has_drawn(app):
+        updates.say(updates.OPENED_THERE)
+        if not app.window.events.closed.wait(updates.STAYS_SECONDS):
+            updates.settled_in(mine)
 
 
 def main() -> None:
@@ -697,35 +758,73 @@ def main() -> None:
     if sys.platform == "win32" and "--uninstall" in sys.argv:
         uninstall("--quiet" in sys.argv)
         return
-    if move_in():  # opened from the download: now in Applications (Mac) or your programs folder (Windows)
-        return
-    if sys.platform == "win32" and getattr(sys, "frozen", False) and not misplaced() and not settled():
-        threading.Thread(target=settle, args=(Path(sys.executable).resolve(),), daemon=True).start()
+    # (a new build tried from beside opens just as it will from its place, up to its sign-in)
+    beside = Path(sys.argv[sys.argv.index(updates.UPDATE) + 1]) if updates.UPDATE in sys.argv[:-1] else None
     try:
+        mine = updates.Open()
         app = App()
     except OSError as exc:  # (no right to its own folder, say: it can keep nothing, nor install)
         tell(
             f"Mirage can't use its folder on this computer ({exc}). Make sure you may write there, then open it again."
         )
         return
-    open_window(app, **LOOKS)
+    if beside is None:
+        # opened from the download: now in Applications (Mac) or your programs folder (Windows)
+        if move_in(int(updates.stamp().get("number", 0)), mine.alone):
+            return
+        if sys.platform == "win32" and getattr(sys, "frozen", False) and not misplaced() and not settled():
+            threading.Thread(target=settle, args=(Path(sys.executable).resolve(),), daemon=True).start()
+        try:
+            if updates.AS_IS not in sys.argv and updates.try_newer(mine):
+                return
+        except Exception as exc:  # (never in the way of opening)
+            print(f"Not updated: {exc!r}", file=sys.stderr)
+    open_window(app, **{**LOOKS, "confirm_close": beside is None})
     if sys.platform == "darwin":
-        close_as_it_quits(app)
+        close_as_it_quits(app, said=beside is None)
+        no_reopening()
     app.begin()
+
+    def work() -> None:
+        if (where := beside) is not None:
+            return take_over(app, where, mine)
+        threading.Thread(target=keep_current, args=(app,), daemon=True).start()
+        threading.Thread(target=settle_in, args=(app, mine), daemon=True).start()
+
     try:  # (its storage: what Mirage's pages remember, the tab you were on, your filters)
-        run_window(app, base() / "window")
+        run_window(app, base() / "window", work, quiet=beside is not None)
     except Exception as exc:  # (Windows without Edge's web view: rare, but said rather than nothing)
+        if beside is not None:  # (the app that started it opens instead)
+            print(f"Couldn't open: {exc!r}", file=sys.stderr)
+            os._exit(1)
         missing(exc)
+    if beside is None and app.window.events.closed.is_set():
+        updates.say(updates.CLOSED)
     app.close()
 
 
-def close_as_it_quits(app: App) -> None:
-    """A Mac's Quit (Cmd+Q, the Dock, logging out) ends the program without coming back to main: closed as it goes."""
+def no_reopening() -> None:
+    """A Mac asks, after an app was killed, whether to reopen its windows: this one has none to bring back."""
+    from Foundation import NSUserDefaults  # pyright: ignore
+
+    defaults: Any = NSUserDefaults.standardUserDefaults()  # pyright: ignore
+    defaults.setBool_forKey_(True, "ApplePersistenceIgnoreState")  # pyright: ignore
+
+
+def close_as_it_quits(app: App, said: bool = False) -> None:
+    """A Mac's Quit (Cmd+Q, the Dock, logging out) ends the program without coming back to main: closed as it goes.
+    `said`: the build that opened this one, and watches it, is told it was you (updates.take_over)."""
     from Foundation import NSNotificationCenter  # pyright: ignore
 
     center: Any = NSNotificationCenter.defaultCenter()  # pyright: ignore
     name = "NSApplicationWillTerminateNotification"
-    app.quits = center.addObserverForName_object_queue_usingBlock_(name, None, None, lambda _: app.close())  # pyright: ignore
+
+    def quits(_: Any) -> None:
+        if said or not app.drawn.is_set():
+            updates.say(updates.CLOSED)
+        app.close()
+
+    app.quits = center.addObserverForName_object_queue_usingBlock_(name, None, None, quits)  # pyright: ignore
 
 
 def tell(text: str) -> None:
@@ -790,6 +889,7 @@ def self_test(out: Path) -> int:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     app = App.__new__(App)  # (no sign-in, no Mirage: only the window's own parts)
     app.lock, app.version, app.details, app.on_dashboard, app.mirage = threading.Lock(), 0, [], False, None
+    app.drawn, app.newer = threading.Event(), False
     app.view = {"screen": "sign-in", "key": "the-saved-key", "error": ""}
     window = open_window(app, **LOOKS)
     page = f"http://127.0.0.1:{server.server_address[1]}/"

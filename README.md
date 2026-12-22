@@ -15,7 +15,8 @@ Download, open, paste your key. That's all.
 
 **It puts itself away.** The first time, the app moves itself where apps belong and opens from there: into
 **Applications** on a Mac (the .dmg then closes), into your programs folder on Windows with a Start menu and desktop
-shortcut (the download is then deleted). A newer download opened later replaces it the same way.
+shortcut (the download is then deleted). After that it keeps itself current: a newer app is downloaded while it's open
+and put in place the next time you open it. One that doesn't open is dropped, and the app you had opens instead.
 
 **Sign in.** Paste the key your admin gave you. Admins also type the 6-digit code from their authenticator app.
 The first time, the app shows your server's name and asks if it's yours: Mirage installs from that server.
