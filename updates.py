@@ -202,19 +202,21 @@ def _read(url: str) -> Any:
 
 
 def newest(build: dict[str, Any]) -> tuple[int, str, int, str]:
-    """The newest release: its number, and this system's download, its size and its SHA-256."""
+    """This system's download in the newest release: its build's number (0: none is named), its name, its size and its
+    SHA-256. The two systems' can be of different builds: GitHub has no Mac free at times."""
     name = DOWNLOADS[sys.platform]
     said = _read(f"{build.get('files', FILES)}/{MANIFEST}")
     text = str(said["manifest"])
-    if key := build.get("key"):
-        if not signed(bytes.fromhex(key), text.encode(), bytes.fromhex(said["signature"])):
-            raise ValueError("the release isn't signed by its key")
-        file = json.loads(text)["files"][name]
-        size, digest = file["size"], file["sha256"]
-    else:
-        file = next(a for a in _read(build.get("api", API))["assets"] if a["name"] == name)
-        size, digest = file["size"], file["digest"].removeprefix("sha256:")
-    return int(json.loads(text)["number"]), name, int(size), str(digest)
+    key = build.get("key")
+    if key and not signed(bytes.fromhex(key), text.encode(), bytes.fromhex(said["signature"])):
+        raise ValueError("the release isn't signed by its key")
+    file = json.loads(text)["files"].get(name)
+    if file is None:
+        return 0, name, 0, ""
+    if key:
+        return int(file["number"]), name, int(file["size"]), str(file["sha256"])
+    asset = next(a for a in _read(build.get("api", API))["assets"] if a["name"] == name)
+    return int(file["number"]), name, int(asset["size"]), str(asset["digest"]).removeprefix("sha256:")
 
 
 def fetch(url: str, dest: Path, size: int, digest: str, go: Callable[[], bool]) -> None:

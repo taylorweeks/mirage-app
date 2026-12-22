@@ -1,8 +1,8 @@
 """The app updating itself, on a real Windows PC and Mac (build.yml runs it on GitHub's): an old build, two broken ones
 and a new one built here, each opened as a person does, with a stand-in for GitHub's releases that cuts a download off,
 hands out a tampered one, or never answers. `python check_update.py`: says each step, ends with 1 at the first that
-fails. `python check_update.py --released TAG`: what's published under TAG on GitHub, asked for and
-downloaded as the app does.
+fails. `python check_update.py --released TAG FILES...`: these, as published under TAG on GitHub,
+asked for and downloaded as the app does.
 """
 
 from __future__ import annotations
@@ -55,7 +55,8 @@ class GitHub(http.server.BaseHTTPRequestHandler):
             now.wait(120)
             return
         if name == updates.MANIFEST:
-            body = release.manifest(OTHER if how == "forged" else KEY, offered, "c", [built[offered]]).encode()
+            file = release.entry(offered, "c", built[offered])
+            body = release.manifest(OTHER if how == "forged" else KEY, {NAME: file}).encode()
         else:
             asked.append(name)
             body = built[offered].read_bytes()
@@ -249,6 +250,7 @@ def main() -> None:
             print(f"held, and started at {time.strftime('%H:%M:%S')}", flush=True)
             start()
             until("the app held by another program: the old build opens", lambda: is_build(1) and shows(place), 180)
+        print((updates.base() / "app.log").read_text(encoding="utf-8", errors="replace")[-2000:], flush=True)
         end()
     for seconds in (3.0, 9.0):  # (a power cut, or two)
         start()
@@ -281,7 +283,7 @@ def main() -> None:
     print("all good")
 
 
-def released(tag: str) -> None:
+def released(tag: str, *new: str) -> None:
     repository = updates.RELEASES.removesuffix("/releases/latest")
     found = {"files": f"{repository}/releases/download/{tag}", "api": f"{updates.API.removesuffix('latest')}tags/{tag}"}
     read = updates._read  # pyright: ignore[reportPrivateUsage]
@@ -296,9 +298,13 @@ def released(tag: str) -> None:
     for system in updates.DOWNLOADS:
         sys.platform = system
         number, name, size, digest = updates.newest(found)
+        if not number and name not in new:
+            print(f"ok: {name} isn't named: nothing new for its apps")
+            continue
+        assert number, f"{name} isn't named"
         updates.fetch(f"{found['files']}/{name}", WORK / name, size, digest, lambda: True)
         print(f"ok: build {number}, {name}: {size >> 20} MB, as GitHub's own SHA-256 has it")
 
 
 if __name__ == "__main__":
-    released(sys.argv[2]) if sys.argv[1:2] == ["--released"] else main()
+    released(*sys.argv[2:]) if sys.argv[1:2] == ["--released"] else main()
