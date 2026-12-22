@@ -79,7 +79,7 @@ let polling = false;
 const SCREENS = {
   "sign-in": (v) => `
     <h1 class="alone">Sign in</h1>
-    <form class="card" id="sign-in">
+    <form class="card" id="sign-in" autocomplete="off">
       <label for="key">Key</label><input id="key" class="key secret" autocomplete="off" spellcheck="false" value="${esc(v.key)}" autofocus>
       <label for="code">Code from your authenticator (admins)</label><input id="code" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8">
       <button class="primary" type="submit"${v.busy ? " disabled" : ""}>${v.busy ? "Signing in…" : "Sign in"}</button>

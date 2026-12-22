@@ -5,6 +5,7 @@ PyInstaller builds this file into Mirage-Strategies.exe and Mirage-Strategies.dm
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import re
@@ -27,13 +28,17 @@ from mirage_app import (
     RESTART_CODE,
     Refused,
     Saved,
+    Turn,
     answering,
     base,
     box,
     bundled,
     call,
+    doubt,
     end,
     end_leftover,
+    free_port,
+    home_of,
     install,
     misplaced,
     move_in,
@@ -44,15 +49,21 @@ from mirage_app import (
     settled,
     sign_out,
     start,
+    stop_installing,
     uninstall,
 )
 from webview.menu import Menu, MenuAction, MenuSeparator
 
 SIGN_IN_SECONDS = 45  # signing in given up on after this long, whatever it's waiting on
-DASHBOARD = f"http://127.0.0.1:{PORT}/"
+SIGNED_IN_SECONDS = 60.0  # how often the server is asked whether this sign-in is still good (an admin can end it)
+CLOSE_SECONDS = 15.0  # telling the server the app has signed out is given up on after this long, closed
 DETAIL_LINES = 300  # the Details box keeps this many of the latest lines
 CLOSE_WORDS = {"global.quitConfirmation": "Close Mirage? It stops until you open the app again.",
                "global.quit": "Close"}  # fmt: skip
+
+
+class Left(Exception):
+    """Signed out, closed or started again while this start was under way: it stops where it is."""
 
 
 class App:
@@ -68,8 +79,15 @@ class App:
         self.on_dashboard = False  # Mirage itself in the window (else the app's own screens)
         self.mirage: subprocess.Popen[bytes] | None = None
         self.showing = 0  # which start of Mirage the window shows now: a stopped one's news is ignored
+        self.closed = False
+        self.quits: Any = None  # (a Mac's watch for Quit, kept: close_as_it_quits)
+        self.port = PORT  # Mirage's dashboard's, this time
         self.ending = threading.Lock()  # (one Mirage at a time: the next starts once the last has ended)
+        self.placing = threading.Lock()  # (Mirage is never put in the window just as you sign out)
+        self.running = threading.Lock()  # (and one start of it: a newer one waits for the last to let go)
+        self.turn = Turn()  # (and one open app)
         self.signing: object | None = None  # the sign-in waited on now
+        self.asking: threading.Thread | None = None  # the last one's, asking the server
         self.asked: tuple[str, str, str] | None = None  # the sign-in (key, code, hub) waiting on "Is this your server?"
         self.pem = ""  # the server's key file, chosen on Set up a server
         self.server: tuple[str, str, Path] | None = None
@@ -81,10 +99,22 @@ class App:
         self.sign_in_screen()
 
     def close(self) -> None:
-        """The window closed: Mirage stopped (it gets its few seconds to save), then signed out."""
+        """The window closed: Mirage stopped (it gets its few seconds to save), then signed out. Once."""
+        if self.closed:
+            return
+        self.closed = True
+        self.signing = None
+        if self.asking is not None:  # (a sign-in still being answered: ended there, or kept just now and ended below)
+            self.asking.join(CLOSE_SECONDS)
         self.showing += 1
         self.end_mirage()
-        sign_out(self.saved.get("hub"), self.saved.get("session"))
+        hub, session = self.saved.get("hub"), self.saved.get("session")
+        leaving = threading.Thread(target=sign_out, args=(hub, session), daemon=True)
+        leaving.start()
+        leaving.join(CLOSE_SECONDS)
+        if self.running.acquire(timeout=CLOSE_SECONDS):  # (an install cut off is done with its files)
+            self.running.release()
+        self.turn.let_go()
 
     # what's shown ------------------------------------------------------------------------------------------------
 
@@ -110,45 +140,61 @@ class App:
                 return None
             return {"version": self.version, "view": {**self.view, "details": self.details}}
 
-    def to_launcher(self) -> None:
-        """The app's own screens back in the window (Mirage restarting, stopped, or signed out)."""
-        if self.on_dashboard and self.window is not None:
+    def to_launcher(self, again: bool = False) -> None:
+        """The app's own screens back in the window (Mirage restarting, stopped, or signed out). `again`: even when
+        they're there already (a mouse's Back button can have left them)."""
+        if (self.on_dashboard or again) and self.window is not None:
             self.on_dashboard = False
             self.window.load_html(launcher_html())
 
     def to_dashboard(self) -> None:
         if self.window is not None:
             self.on_dashboard = True
-            self.window.load_url(DASHBOARD)
+            self.window.load_url(self.dashboard())
+
+    def dashboard(self) -> str:
+        return f"http://127.0.0.1:{self.port}/"
 
     # signing in --------------------------------------------------------------------------------------------------
 
     def sign_in_screen(self, key: str = "", error: str = "") -> None:
+        self.signing = self.asked = None  # (one still being answered is given up on)
         self.to_launcher()
         self.show(screen="sign-in", key=key, error=error)
 
     def sign_in(self, key: str, code: str) -> None:
         """Signs in with a key, once its server is one you've said yes to: anyone can make a key, and the app runs
         what its server hands out. Asked the first time and whenever the server changes, before it's reached."""
+        attempt = object()
+        with self.lock:
+            # (clicked twice: a code works once, so the second try would be refused)
+            if self.signing is not None or self.view.get("screen") == "starting":
+                return
+            self.signing = attempt  # (an answer to an attempt given up on is ignored)
         key, code = "".join(key.split()), "".join(code.split())
         try:
             hub, _ = read_key(key)
         except ValueError as exc:
+            self.signing = None
             self.show(screen="sign-in", key=key, error=str(exc))
             return
         if hub != self.saved.get("hub"):
+            self.signing = None
             self.asked = (key, code, hub)
             self.show(screen="server", server=server_name(hub), key=key)
             return
-        attempt = object()
-        self.signing = attempt  # (an answer to an attempt given up on is ignored)
         self.show(screen="sign-in", key=key, busy=True)
 
-        def answer(error: str) -> None:
-            if self.signing is not attempt:
-                return
-            self.signing = None
-            if error:
+        def answer(error: str, found: dict[str, Any] | None = None) -> None:
+            with self.lock:
+                if waited := self.signing is attempt:
+                    self.signing = None
+                    if found:
+                        self.saved.set(**{k: found[k] for k in ("session", "name", "role", "expires")})
+            if not waited:
+                if found:  # (given up on meanwhile: signed in to nothing)
+                    sign_out(hub, found["session"])
+            elif error:
                 self.show(screen="sign-in", key=key, error=error)
             else:
                 self.start_mirage()
@@ -156,16 +202,14 @@ class App:
         def work() -> None:
             try:
                 found = call(f"{hub}/hub/sign-in", {"key": key, "code": code})
-                if self.signing is attempt:
-                    self.saved.set(session=found["session"], name=found["name"], role=found["role"],
-                                   expires=found["expires"])  # fmt: skip
-                answer("")
+                answer("", found)
             except (ValueError, ConnectionError) as exc:
                 answer("Type the 6-digit code from your authenticator app" if str(exc) == "code needed" else str(exc))
             except Exception as exc:  # (never left saying "Signing in…")
                 answer(f"Couldn't sign in: {exc}")
 
-        threading.Thread(target=work, daemon=True).start()
+        self.asking = threading.Thread(target=work, daemon=True)
+        self.asking.start()
         # (finding the server's address isn't bound by the request's own timeout)
         timer = threading.Timer(SIGN_IN_SECONDS, answer, args=("Your server didn't answer: check your internet "
                                                                "connection and sign in again",))  # fmt: skip
@@ -183,12 +227,17 @@ class App:
     def sign_out(self) -> None:
         if not self.ask("Sign out? Mirage stops, and you'll need your key to sign in again."):
             return
-        self.showing += 1  # (what the stopping Mirage says from here on isn't for the sign-in screen)
+        with self.placing:
+            self.showing += 1  # (what the stopping Mirage says from here on isn't for the sign-in screen)
+        left = self.showing
         hub, session = self.saved.get("hub"), self.saved.get("session")
 
         def leave() -> None:
             self.end_mirage()  # (it still uses the session)
             sign_out(hub, session)
+            with self.running:  # (an install cut off is done with its files before another app may start)
+                if self.showing == left:
+                    self.turn.let_go()
 
         threading.Thread(target=leave).start()  # (not a daemon: the app closed right after still says so)
         self.saved.forget()
@@ -207,55 +256,98 @@ class App:
         """Install, start, and start again on each update, until the window closes or signs out (a newer run)."""
 
         def say(text: str) -> None:
-            if run == self.showing:
-                self.change(status=text + "…")
-                self.detail(text)
+            if run != self.showing:
+                raise Left
+            self.change(status=text + "…")
+            self.detail(text)
 
         def stopped(status: str) -> None:
             if run == self.showing:
                 self.to_launcher()
                 self.change(state="stopped", status=status)
 
-        while run == self.showing:
-            try:
-                self.end_mirage()  # (the one before, still ending after a sign out, has the dashboard's port)
-                folder, version = install(self.saved.get("hub"), self.saved.get("session"), say)
-                if run != self.showing:
+        self.end_mirage()  # (the one before, or its install)
+        with self.running:
+            while run == self.showing:
+                try:
+                    if not self.turn.take():  # (or the last one closed is still ending)
+                        say("Mirage is open in another window: close that one to go on here")
+                        while not self.turn.take() and run == self.showing:
+                            time.sleep(0.5)
+                    end_leftover()  # (it has files here in use, too)
+                    folder, version = install(self.saved.get("hub"), self.saved.get("session"), say)
+                    say("Starting Mirage")
+                    with self.ending:  # (signed out or closed until now: never started; from now on: ended)
+                        if run != self.showing:
+                            return
+                        self.port = free_port()
+                        process = self.mirage = start(folder, version, self.saved, self.port)
+                    answered = self.wait_for_it(process, version, run)
+                    code = self.watch(process, run)
+                    if code == RESTART_CODE:
+                        if run == self.showing:
+                            self.to_launcher()
+                            self.change(state="starting")
+                        say("Updating Mirage")
+                        continue
+                    if code and not answered and run == self.showing:
+                        doubt()
+                    log = home_of(str(self.saved.get("role"))) / "mirage.log"
+                    stopped(f"Mirage stopped (code {code}). Its console: {log}")
                     return
-                end_leftover()
-                say("Starting Mirage")
-                process = self.mirage = start(folder, version, self.saved)
-                for _ in range(600):
-                    if run != self.showing or answering() or process.poll() is not None:
-                        break
-                    time.sleep(0.5)
-                if run != self.showing:
-                    self.end_mirage()
+                except Left:
                     return
-                if process.poll() is None:
-                    self.change(state="running", status=f"Mirage is running (version {version[:7]}).")
-                    self.to_dashboard()
-                code = process.wait()
-                if code == RESTART_CODE:
+                except Refused as exc:  # the hub turned the session down: sign in again
                     if run == self.showing:
-                        self.to_launcher()
-                        self.change(state="starting")
-                    say("Updating Mirage")
-                    continue
-                stopped(f"Mirage stopped (code {code}). Its console: {base() / 'home' / 'mirage.log'}")
-                return
-            except Refused as exc:  # the hub turned the session down: sign in again
-                if run == self.showing:
-                    self.saved.set(session="")
-                    self.sign_in_screen(error=f"Sign in again: {exc}")
-                return
-            except Exception as exc:  # shown; tried again with Start again
-                stopped(f"Couldn't start Mirage: {exc}")
-                return
+                        self.saved.set(session="")
+                        self.sign_in_screen(error=f"Sign in again: {exc}")
+                        self.end_mirage()
+                        self.turn.let_go()
+                    return
+                except Exception as exc:  # shown; tried again with Start again
+                    full = "No space left" in str(exc) or "not enough space" in str(exc)  # (a Mac's words, Windows')
+                    why = "this computer's disk is full. Free 2 GB, then click Start again" if full else exc
+                    stopped(f"Couldn't start Mirage: {why}")
+                    return
+
+    def wait_for_it(self, process: subprocess.Popen[bytes], version: str, run: int) -> bool:
+        """Mirage shown once its dashboard answers (5 minutes at most): whether it did."""
+        answered = False
+        for _ in range(600):
+            if run != self.showing or process.poll() is not None:
+                return False
+            if answered := answering(self.port):
+                break
+            time.sleep(0.5)
+        with self.placing:
+            if run == self.showing:
+                self.change(state="running", status=f"Mirage is running (version {version[:7]}).")
+                self.to_dashboard()
+        return answered
+
+    def watch(self, process: subprocess.Popen[bytes], run: int) -> int:
+        """How Mirage ended, once it has. The server is asked now and then whether this sign-in is still good: when an
+        admin has ended it, Refused."""
+        while True:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                return process.wait(SIGNED_IN_SECONDS)
+            for again in (True, False):  # (asked twice: one odd answer signs no one out)
+                try:
+                    call(f"{self.saved.get('hub')}/hub/me", session=self.saved.get("session"))
+                    break
+                except Refused:
+                    if run != self.showing:
+                        break
+                    if not again:
+                        raise
+                    time.sleep(3)
+                except (ValueError, ConnectionError):  # (out of reach: asked again later)
+                    break
 
     def end_mirage(self) -> None:
-        """The running Mirage stopped and waited on (end). Never from the window's own thread while the window is
-        shown: it would freeze while Mirage saves what it has."""
+        """The running Mirage (and an install under way) stopped and waited on (end). Never from the window's own
+        thread while the window is shown: it would freeze while Mirage saves what it has."""
+        stop_installing()
         with self.ending:
             process = self.mirage
             if process is None or process.poll() is not None:
@@ -265,6 +357,7 @@ class App:
     # setting a server up ---------------------------------------------------------------------------------------
 
     def setup_screen(self) -> None:
+        self.signing = None
         self.details = []
         self.show(screen="setup", user="ubuntu", pem=self.pem)
 
@@ -393,13 +486,14 @@ class Api:
         self._app.sign_out()
 
     def start_again(self) -> None:
-        self._app.start_mirage()
+        if self._app.view.get("state") == "stopped":  # (clicked twice: started once)
+            self._app.start_mirage()
 
     def open_mirage(self) -> None:
         self._app.to_dashboard()
 
     def open_browser(self) -> None:
-        webbrowser.open(DASHBOARD)
+        webbrowser.open(self._app.dashboard())
 
     def setup_screen(self, _key: str = "") -> None:
         self._app.setup_screen()
@@ -460,12 +554,14 @@ def menu(app: App) -> list[Menu]:
     def reload() -> None:
         if app.on_dashboard:
             app.to_dashboard()
+        else:
+            app.to_launcher(again=True)
 
     def status() -> None:
-        app.to_launcher()
+        app.to_launcher(again=True)
 
     return [Menu(APP, [MenuAction("App status", status), MenuAction("Reload", reload),
-                       MenuAction("Open in browser", lambda: webbrowser.open(DASHBOARD)), MenuSeparator(),
+                       MenuAction("Open in browser", lambda: webbrowser.open(app.dashboard())), MenuSeparator(),
                        MenuAction("Sign out", app.sign_out)])]  # fmt: skip
 
 
@@ -502,11 +598,22 @@ def run_window(app: App, storage: Path, work: Callable[[], None] | None = None) 
 LOG = "app.log"  # what went wrong in the app itself, in its folder (Mirage's own console: home/mirage.log)
 
 
+SECRETS = re.compile(r"mirage1\.[\w-]+|\b[A-Z2-7]{32}\b")  # a key, and an authenticator app's secret
+
+
+class Log(io.TextIOWrapper):
+    """LOG, without a key in it: an error of the web view's own can quote what the app's screens were showing."""
+
+    def write(self, text: str, /) -> int:
+        super().write(SECRETS.sub("(hidden)", text))
+        return len(text)
+
+
 def keep_log() -> None:
     """What the app prints, its errors above all, kept in LOG: built for Windows it has nowhere to print to."""
     if getattr(sys, "frozen", False) and sys.stderr is None:
         with contextlib.suppress(OSError):
-            sys.stdout = sys.stderr = (base() / LOG).open("w", encoding="utf-8", buffering=1)
+            sys.stdout = sys.stderr = Log((base() / LOG).open("wb"), encoding="utf-8", line_buffering=True)
 
 
 def main() -> None:
@@ -518,8 +625,16 @@ def main() -> None:
         return
     if sys.platform == "win32" and getattr(sys, "frozen", False) and not misplaced() and not settled():
         threading.Thread(target=settle, args=(Path(sys.executable).resolve(),), daemon=True).start()
-    app = App()
+    try:
+        app = App()
+    except OSError as exc:  # (no right to its own folder, say: it can keep nothing, nor install)
+        tell(
+            f"Mirage can't use its folder on this computer ({exc}). Make sure you may write there, then open it again."
+        )
+        return
     open_window(app, **LOOKS)
+    if sys.platform == "darwin":
+        close_as_it_quits(app)
     app.begin()
     try:  # (its storage: what Mirage's pages remember, the tab you were on, your filters)
         run_window(app, base() / "window")
@@ -528,14 +643,33 @@ def main() -> None:
     app.close()
 
 
-def missing(exc: Exception) -> None:
-    text = (f"Mirage couldn't open its window ({exc}). On Windows, install Microsoft Edge WebView2 from "
-            "go.microsoft.com/fwlink/p/?LinkId=2124703, then open Mirage again.")  # fmt: skip
+def close_as_it_quits(app: App) -> None:
+    """A Mac's Quit (Cmd+Q, the Dock, logging out) ends the program without coming back to main: closed as it goes."""
+    from Foundation import NSNotificationCenter  # pyright: ignore
+
+    center: Any = NSNotificationCenter.defaultCenter()  # pyright: ignore
+    name = "NSApplicationWillTerminateNotification"
+    app.quits = center.addObserverForName_object_queue_usingBlock_(name, None, None, lambda _: app.close())  # pyright: ignore
+
+
+def tell(text: str) -> None:
+    """Something said with no window to say it in: a box of the computer's own."""
+    print(text, file=sys.stderr)
     if sys.platform == "win32":
         box(text, 0x10)
-        webbrowser.open("https://go.microsoft.com/fwlink/p/?LinkId=2124703")
-    else:
-        print(text, file=sys.stderr)
+    elif sys.platform == "darwin":
+        script = "on run argv\ndisplay alert (item 1 of argv) message (item 2 of argv)\nend run"
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["osascript", "-e", script, APP, text], check=False, capture_output=True)
+
+
+def missing(exc: Exception) -> None:
+    if sys.platform != "win32":
+        tell(f"Mirage couldn't open its window ({exc}). Open it again.")
+        return
+    tell(f"Mirage couldn't open its window ({exc}). Install Microsoft Edge WebView2 from "
+         "go.microsoft.com/fwlink/p/?LinkId=2124703, then open Mirage again.")  # fmt: skip
+    webbrowser.open("https://go.microsoft.com/fwlink/p/?LinkId=2124703")
 
 
 # self_test's page asking for the app's functions as pywebview's own code does, whatever names it was given: what each

@@ -33,12 +33,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import IO, Any, cast
 
 APP = "Mirage Strategies"  # its name, as shown
 FOLDER = "Mirage"  # its folder on this computer (kept: an update leaves what's installed where it was)
-PORT = 8765  # Mirage's dashboard, on this computer only
+PORT = 8765  # Mirage's dashboard, on this computer only (or the first free one after it: free_port)
+PORTS = 40
 RESTART_CODE = 75  # Mirage ends with this to be updated and started again (mirage/update.py)
 KEY_PREFIX = "mirage1."
 PYTHON = "3.13"
@@ -86,10 +89,27 @@ def base() -> Path:
     return path
 
 
+HELD_SECONDS = 10.0  # Windows won't move or delete a file another program has open (an antivirus reads each new one
+# for a moment): tried again for this long
+
+
+def held(move: Callable[[], Any]) -> None:
+    """Moves or deletes a file or folder (`move`), tried again while another program holds it."""
+    until = time.monotonic() + HELD_SECONDS
+    while True:
+        try:
+            move()
+            return
+        except PermissionError:
+            if sys.platform != "win32" or time.monotonic() > until:  # (elsewhere it's no rights to it: no wait helps)
+                raise
+            time.sleep(0.25)
+
+
 def private_file(path: Path, text: str) -> None:
     """A file only you can read (your key, your session)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.unlink(missing_ok=True)
+    held(lambda: path.unlink(missing_ok=True))
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
@@ -102,9 +122,10 @@ class Saved:
     def __init__(self) -> None:
         self.path = base() / "launcher.json"
         try:
-            kept: dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
+            found = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            kept = {}
+            found = None
+        kept = cast(dict[str, Any], found if isinstance(found, dict) else {})
         self.left = str(kept.get("session") or "")  # an older app's, kept as it closed: to be ended (App.begin)
         self.data: dict[str, Any] = {}
         if hub := kept.get("hub"):
@@ -122,13 +143,15 @@ class Saved:
             self._write()
 
     def _write(self) -> None:
-        private_file(self.path, json.dumps({"hub": self.get("hub")}, indent=1))
+        with contextlib.suppress(OSError):  # (the disk full: signed in all the same, and asked again next time)
+            private_file(self.path, json.dumps({"hub": self.get("hub")}, indent=1))
 
     def forget(self) -> None:
         """Everything but the server's address: signing in to the same one again doesn't ask about it again."""
         hub = self.get("hub")
         self.data = {}
-        self.path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            held(lambda: self.path.unlink(missing_ok=True))
         if hub:
             self.set(hub=hub)
 
@@ -179,6 +202,8 @@ def call(url: str, body: dict[str, Any] | None = None, session: str = "", timeou
             said = str(exc)
         raise (Refused if exc.code in (401, 403) else ValueError)(said) from None
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, ssl.SSLCertVerificationError) and exc.reason.verify_code in (9, 10):  # (its dates)
+            raise ConnectionError("This computer's date or time is wrong: set it right, then try again") from None
         raise ConnectionError(f"Couldn't reach your server ({exc.reason}): check your internet connection") from None
     except (OSError, http.client.HTTPException) as exc:  # (no answer in time, or the connection dropped mid-answer)
         raise ConnectionError(
@@ -195,16 +220,40 @@ def sign_out(hub: str, session: str) -> None:
             call(f"{hub}/hub/sign-out", {}, session, timeout=10)
 
 
+DOWNLOAD_TRIES = 3
+
+
 def download(url: str, dest: Path, session: str = "") -> None:
+    """`url` saved to `dest`, whole or not at all; a connection that drops is tried again."""
+    for left in reversed(range(DOWNLOAD_TRIES)):
+        try:
+            _download(url, dest, session)
+            return
+        except urllib.error.HTTPError as exc:  # (an answer: asking again gets the same)
+            raise ConnectionError(
+                f"{server_name(url)} couldn't send the download ({exc.code}): try again later"
+            ) from None
+        except (OSError, http.client.HTTPException) as exc:
+            dropped = isinstance(exc, (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSLError))
+            if not dropped and isinstance(exc, OSError):  # (the disk full, say)
+                raise
+            if not left:
+                why = "The download was cut off: check your internet connection, then click Start again"
+                raise ConnectionError(why) from None
+            time.sleep(1)
+
+
+def _download(url: str, dest: Path, session: str) -> None:
     headers = {"Authorization": f"Bearer {session}"} if session else {}
     part = dest.with_name(dest.name + ".part")
     asked = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(asked, timeout=600, context=TLS) as r, part.open("wb") as f:
+    # (the timeout is for each piece, not the whole: a slow connection gets there, a dead one is said)
+    with urllib.request.urlopen(asked, timeout=60, context=TLS) as r, part.open("wb") as f:
         shutil.copyfileobj(r, f, 1 << 20)
         whole = r.headers.get("Content-Length")
         if whole is not None and f.tell() != int(whole):
-            raise ConnectionError("The download was cut off: check your internet connection, then open Mirage again")
-    part.replace(dest)
+            raise ConnectionError("cut off")
+    held(lambda: part.replace(dest))
 
 
 # --- installing and running Mirage ------------------------------------------------------------------------------
@@ -230,130 +279,321 @@ def uv() -> Path:
         member = next(m for m in z.namelist() if Path(m).name == wanted and "/scripts/" in m)
         part.write_bytes(z.read(member))
     part.chmod(part.stat().st_mode | stat.S_IEXEC)
-    os.replace(part, exe)
+    held(lambda: part.replace(exe))
     archive.unlink(missing_ok=True)
     return exe
 
 
+_installer: subprocess.Popen[str] | None = None  # the program installing Mirage's parts now
+
+
+_cut = False  # the install under way isn't wanted any more: what it starts next is ended too
+
+
+def stop_installing() -> None:
+    """The install under way cut off (the app closed, or signed out): it never runs on alone."""
+    global _cut
+    _cut = True
+    if (process := _installer) is not None and process.poll() is None:
+        process.kill()
+
+
+def clean_env() -> dict[str, str]:
+    """This computer's environment for Mirage's own Python: another Python's settings would break it."""
+    other = ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "VIRTUAL_ENV", "CONDA_PREFIX")
+    return {k: v for k, v in _fresh_env().items() if k.upper() not in other}
+
+
+def _proxied() -> dict[str, str]:
+    """The proxy this computer's own settings name (Windows and a Mac keep one there, where uv doesn't look)."""
+    found = urllib.request.getproxies()
+    return {f"{k.upper()}_PROXY": found[k] for k in ("http", "https") if found.get(k)}
+
+
 def _run(args: list[str], say: Any, cwd: Path | None = None) -> None:
+    global _installer
     flags = NO_WINDOW if sys.platform == "win32" else 0
-    done = subprocess.run(args, cwd=cwd, capture_output=True, text=True, creationflags=flags)
-    if done.returncode:
-        tail = (done.stderr or done.stdout).strip().splitlines()[-6:]
+    _installer = process = subprocess.Popen(args, cwd=cwd, env=clean_env() | _proxied(), stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                            creationflags=flags)  # fmt: skip
+    if _cut:
+        process.kill()
+    out, err = process.communicate()
+    if process.returncode:
+        tail = (err or out).strip().splitlines()[-6:]
         say("\n".join(tail))
         raise RuntimeError(f"{Path(args[0]).name} failed: {tail[-1] if tail else 'no message'}")
 
 
+def _end_installers(tool: Path) -> None:
+    """An installer an app that was killed left running (it's this app's turn: none is at work) ended, or it would
+    write among what's installed now."""
+    if sys.platform == "win32":
+        _powershell("Get-Process uv -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:MIRAGE_TOOL } | "
+                    "Stop-Process -Force", tool=str(tool))  # fmt: skip
+        return
+    for line in _said_by("/bin/ps", "-axww", "-o", "pid=,command=").splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if command.strip().startswith(str(tool)):
+            with contextlib.suppress(OSError):
+                os.kill(int(pid), signal.SIGKILL)
+
+
+def _python() -> Path:
+    """Mirage's own Python."""
+    return base() / "venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+
+
+def _marker() -> Path:
+    """Says which version is installed, whole: gone while one is being installed."""
+    return base() / "venv" / "mirage-version.txt"
+
+
 def install(hub: str, session: str, say: Any) -> tuple[Path, str]:
-    """Mirage's newest version from the server, installed (only what changed): its folder and version."""
+    """Mirage's newest version from the server, installed (only what changed): its folder and version. When it can't
+    be had, the one installed here."""
+    global _cut
+    _cut = False
     say("Asking your server for the newest Mirage")
+    here = installed()
     try:
         version = str(call(f"{hub}/hub/app", session=session)["version"])
     except Refused:
         raise
     except (ValueError, ConnectionError):  # the server unreachable (offline, or it's restarting): the installed one
-        found = installed()
-        if found is None:
+        if here is None:
             raise
         say("Your server isn't answering: starting the Mirage installed here")
-        return found
+        return here
     if not version:
         raise RuntimeError("Your server can't hand Mirage out yet (it isn't a Git install)")
+    if here is not None and here[1] == version and _python().exists():
+        return here
+    try:
+        folder, version = _fetch(hub, session, version, say)
+    except Exception:  # (cut off, damaged, or no room on the disk: the installed one is whole)
+        if here is None or not _python().exists():
+            raise
+        say("The newest Mirage couldn't be downloaded: starting the one installed here")
+        return here
+    tool, venv = uv(), base() / "venv"
+    _end_installers(tool)
+    if here is None or not _python().exists():  # (one whose install was cut off is made again, never built on)
+        say("Installing Python (first start only: a minute or two)")
+        for aside in base().glob("venv.*.old"):
+            _remove(aside)
+        _remove(venv, must=True)
+        _run([str(tool), "venv", "--seed", "--python", PYTHON, str(venv)], say)
+    say("Installing Mirage's parts (first start: a few minutes)")
+    held(lambda: _marker().unlink(missing_ok=True))
+    try:
+        _run([str(tool), "pip", "install", "--python", str(_python()), "-e", str(folder)], say)
+        _run([str(_python()), "-c", "from mirage import update; update.place_core(); update.tidy_cores()"], say,
+             cwd=folder)  # fmt: skip
+    except RuntimeError:  # (its parts couldn't be downloaded, say: tried again at the next start)
+        if here is None:
+            raise
+        _marker().write_text(here[1])
+        say("The newest Mirage couldn't be installed: starting the one installed here")
+        return here
+    _marker().write_text(version)
+    for old in folder.parent.iterdir():  # (older versions: gone once the new one is in)
+        if old.is_dir() and old.name != folder.name:
+            _remove(old)
+    return folder, version
+
+
+def _fetch(hub: str, session: str, version: str, say: Any) -> tuple[Path, str]:
+    """This version's folder (app/<version>), downloaded unless it's here, and the version it really is."""
     apps = base() / "app"
     folder = apps / version[:12]
-    if not (folder / "pyproject.toml").exists():
-        say("Downloading Mirage")
-        apps.mkdir(parents=True, exist_ok=True)
-        archive = apps / f"{version[:12]}.zip"
-        staging = apps / f"{version[:12]}.unpacking"
-        shutil.rmtree(staging, ignore_errors=True)
-        try:
-            download(f"{hub}/hub/app.zip", archive, session)
-            with zipfile.ZipFile(archive) as z:
-                z.extractall(staging)
-        except (OSError, zipfile.BadZipFile):  # (cut off, or no room on the disk: the installed one is whole)
-            found = installed()
-            if found is None:
-                raise
-            say("The newest Mirage couldn't be downloaded: starting the one installed here")
-            return found
-        finally:
-            archive.unlink(missing_ok=True)
-        staging.replace(folder)
-    tool = uv()
-    venv = base() / "venv"
-    python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-    if not python.exists():
-        say("Installing Python (first start only: a minute or two)")
-        _run([str(tool), "venv", "--seed", "--python", PYTHON, str(venv)], say)
-    marker = venv / "mirage-version.txt"
-    if not marker.exists() or marker.read_text().strip() != version:
-        say("Installing Mirage's parts (first start: a few minutes)")
-        _run([str(tool), "pip", "install", "--python", str(python), "-e", str(folder)], say)
-        _run([str(python), "-c", "from mirage import update; update.place_core(); update.tidy_cores()"], say,
-             cwd=folder)  # fmt: skip
-        marker.write_text(version)
-    for old in apps.iterdir():  # (older versions: gone once the new one is in)
-        if old.is_dir() and old.name != folder.name:
-            shutil.rmtree(old, ignore_errors=True)
+    if (folder / "pyproject.toml").exists():
+        return folder, version
+    say("Downloading Mirage")
+    apps.mkdir(parents=True, exist_ok=True)
+    archive, staging = apps / f"{version[:12]}.zip", apps / f"{version[:12]}.unpacking"
+    _remove(staging)
+    try:
+        download(f"{hub}/hub/app.zip", archive, session)
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(staging)
+            made = z.comment.decode(
+                "ascii", "replace"
+            )  # (git writes the version in: the server may have updated since)
+        if re.fullmatch(r"[0-9a-f]{40}", made):
+            folder, version = apps / made[:12], made
+        if folder.exists():
+            _remove(folder, must=True)
+        held(lambda: staging.replace(folder))
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError):
+        raise ConnectionError("The download was damaged on its way: click Start again") from None
+    finally:
+        for left in (archive, archive.with_name(archive.name + ".part")):
+            with contextlib.suppress(OSError):
+                left.unlink(missing_ok=True)
     return folder, version
+
+
+def _remove(folder: Path, must: bool = False) -> None:
+    """A folder deleted: moved aside first, so one cut off halfway is never taken for whole. One in use stays as it is
+    for now, or with `must`, is waited for and then said."""
+    aside = folder
+    if folder.exists() and not folder.name.endswith(".old"):
+        aside = folder.with_name(f"{folder.name}.{time.time_ns()}.old")
+        try:
+            held(lambda: folder.rename(aside)) if must else folder.rename(aside)
+        except OSError:
+            if must:
+                raise
+            return
+    shutil.rmtree(aside, ignore_errors=True)
 
 
 def installed() -> tuple[Path, str] | None:
     """The Mirage installed here, whole (its folder and version), if any."""
-    marker = base() / "venv" / "mirage-version.txt"
     try:
-        version = marker.read_text().strip()
-    except OSError:
+        version = _marker().read_text().strip()
+    except (OSError, ValueError):
         return None
     folder = base() / "app" / version[:12]
-    return (folder, version) if (folder / "pyproject.toml").exists() else None
+    return (folder, version) if version and (folder / "pyproject.toml").exists() else None
 
 
-def start(folder: Path, version: str, saved: Saved) -> subprocess.Popen[bytes]:
-    """Mirage, started in the background, its data kept apart from its code (home/), its console in home/mirage.log."""
-    home = base() / "home"
+ROOM_BYTES = 2_000_000_000  # what installing Mirage takes, and more
+
+
+def doubt() -> None:
+    """What's installed ended before it ever answered: a file damaged or taken away, perhaps (the power cut, an
+    antivirus). All of it is installed afresh at the next start, when the disk has the room."""
+    if shutil.disk_usage(base()).free < ROOM_BYTES:
+        return
+    found = installed()
+    with contextlib.suppress(OSError):
+        held(lambda: _marker().unlink(missing_ok=True))
+    if found is not None:
+        with contextlib.suppress(OSError):
+            _remove(found[0], must=True)
+
+
+def home_of(role: str) -> Path:
+    """Where Mirage keeps this person's data on this computer: an admin's (every recording, the server's settings) is
+    never a researcher's to see, so each role has its own. One folder was once everyone's: it goes to the researcher
+    when no admin has used it (an admin's holds the server's settings)."""
+    shared, own = base() / "home", base() / "home-researcher"
+    if role == "admin":
+        return shared
+    if (
+        shared.exists()
+        and not own.exists()
+        and not any((shared / "data" / of_admins).exists() for of_admins in ("preferences.json", "researcher"))
+    ):
+        held(lambda: shared.rename(own))  # (in use still: said, and tried again, never left behind for a new one)
+    return own
+
+
+LOG_BYTES = 10_000_000  # Mirage's console is kept to this, and as much again of the one before
+
+
+def start(folder: Path, version: str, saved: Saved, port: int = PORT) -> subprocess.Popen[bytes]:
+    """Mirage, started in the background, its data kept apart from its code (home_of) with its console, mirage.log."""
+    home = home_of(str(saved.get("role")))
     home.mkdir(parents=True, exist_ok=True)
-    venv = base() / "venv"
-    python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-    env = {**os.environ, "MIRAGE_HOME": str(home), "MIRAGE_STRATEGIES_PATH": str(folder / "strategies"),
-           "MIRAGE_ROLE": saved.get("role"), "MIRAGE_HUB_URL": saved.get("hub"),
+    env = {**clean_env(), "MIRAGE_HOME": str(home), "MIRAGE_STRATEGIES_PATH": str(folder / "strategies"),
+           "MIRAGE_ROLE": saved.get("role") or "researcher", "MIRAGE_HUB_URL": saved.get("hub"),
            "MIRAGE_HUB_SESSION": saved.get("session"), "MIRAGE_VERSION": version, "MIRAGE_LAUNCHER": "1",
-           "MIRAGE_PORT": str(PORT), "MIRAGE_TIED": "1", "PYTHONUNBUFFERED": "1"}  # fmt: skip
-    log = (home / "mirage.log").open("ab")
+           "MIRAGE_PORT": str(port), "MIRAGE_TIED": "1", "PYTHONUNBUFFERED": "1",
+           "PYTHONIOENCODING": "utf-8:replace"}  # fmt: skip
+    path = home / "mirage.log"
+    with contextlib.suppress(OSError):
+        if path.stat().st_size > LOG_BYTES:
+            path.replace(path.with_name("mirage.log.old"))
     flags = NO_WINDOW if sys.platform == "win32" else 0
-    # (stdin: a pipe that closes with the app, however it ends: Mirage ends with it, MIRAGE_TIED)
-    return subprocess.Popen([str(python), "-m", "mirage", "--no-browser"], cwd=folder, env=env, stdin=subprocess.PIPE,
-                            stdout=log, stderr=subprocess.STDOUT, creationflags=flags)  # fmt: skip
+    with path.open("ab") as log:
+        # (stdin: a pipe that closes with the app, however it ends: Mirage ends with it, MIRAGE_TIED)
+        return subprocess.Popen([str(_python()), "-m", "mirage", "--no-browser"], cwd=folder, env=env,
+                                stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+                                creationflags=flags)  # fmt: skip
 
 
 def end(process: subprocess.Popen[bytes]) -> None:
-    """Mirage stopped, what it has saved first: asked to, waited on, then killed."""
+    """Mirage stopped, what it has saved first: told the app is gone (its input closes), waited on, then killed."""
     with contextlib.suppress(OSError):
         if process.stdin is not None:
             process.stdin.close()
-    for ask, seconds in ((lambda: None, 12.0 if sys.platform == "win32" else 0.0), (process.terminate, 20.0),
-                         (process.kill, 20.0)):  # fmt: skip
-        ask()  # (on Windows terminate is a kill, so it's given time to end by itself first)
+    # (an older Mirage doesn't see its input close: asked to stop soon, but later on Windows, where that's a kill)
+    unasked = 15.0 if sys.platform == "win32" else 3.0
+    for ask, seconds in ((lambda: None, unasked), (process.terminate, 12.0), (process.kill, 20.0)):
+        ask()
         with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=seconds)
             return
 
 
-def _taken() -> bool:
-    """Whether a program on this computer has the dashboard's port."""
+class Turn:
+    """One open app at a time installs and runs Mirage: the lock on app.lock, let go however the app ends."""
+
+    def __init__(self) -> None:
+        self._file: IO[bytes] | None = None
+
+    def take(self) -> bool:
+        """Whether it's this app's turn (it stays so until let_go)."""
+        if self._file is not None:
+            return True
+        file = (base() / "app.lock").open("ab")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            file.close()
+            return False
+        self._file = file
+        return True
+
+    def let_go(self) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+
+def _taken(port: int) -> bool:
+    """Whether a program on this computer has this port."""
     with socket.socket() as probe:
-        return probe.connect_ex(("127.0.0.1", PORT)) == 0
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _free(port: int) -> bool:
+    """Whether Mirage can have this port: no program has it, and Windows doesn't keep it for itself (Hyper-V's)."""
+    if _taken(port):
+        return False
+    with socket.socket() as probe:
+        if sys.platform != "win32":
+            probe.setsockopt(
+                socket.SOL_SOCKET, socket.SO_REUSEADDR, 1
+            )  # (as Mirage's server asks: just closed is free)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
 
 
 def _holding() -> list[tuple[int, str]]:
-    """The programs that have the dashboard's port: each one's id, and the command it was started with."""
+    """The programs that have the dashboard's port: each one's id, and the command it was started with (on Windows with
+    the one that started it: a virtual environment's python.exe runs the real Python, whose own path says nothing)."""
     if sys.platform == "win32":
         said = _powershell(
             "Get-NetTCPConnection -State Listen -LocalPort $env:MIRAGE_PORTED -ErrorAction SilentlyContinue | "
             "Select-Object -Unique -ExpandProperty OwningProcess | ForEach-Object { "
             "$p = Get-CimInstance Win32_Process -Filter \"ProcessId=$_\"; "
-            "\"$_ $($p.ExecutablePath) $($p.CommandLine)\" }",
+            "$q = Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.ParentProcessId)\"; "
+            "\"$_ $($p.ExecutablePath) $($p.CommandLine) $($q.ExecutablePath) $($q.CommandLine)\" }",
             ported=str(PORT))  # fmt: skip
         found = [line.partition(" ")[::2] for line in said.splitlines()]
     else:
@@ -364,7 +604,8 @@ def _holding() -> list[tuple[int, str]]:
 
 def _said_by(*args: str) -> str:
     try:
-        return subprocess.run(args, capture_output=True, text=True, timeout=15).stdout
+        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=15).stdout  # fmt: skip
     except (OSError, subprocess.SubprocessError):
         return ""
 
@@ -380,26 +621,35 @@ def _runs(pid: int) -> bool:
 
 
 def end_leftover() -> None:
-    """A Mirage of this app's still running from before (the app was killed, or an older one) is ended: it has the
-    dashboard's port, and it's still signed in. Another program there is left alone, and said."""
-    ours = [pid for pid, command in _holding() if str(base()) in command and "mirage" in command] if _taken() else []
+    """A Mirage of this app's still running from before (the app was killed, or an older one) is ended: it's still
+    signed in. Another program that has the dashboard's port is left alone (free_port)."""
+    mine = str(base() / "venv").casefold()
+    ours = [pid for pid, command in _holding() if mine in command.casefold()] if _taken(PORT) else []
     for sign in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):  # (given time to save, then killed)
         for pid in (left := [p for p in ours if _runs(p) or sys.platform == "win32"]):
             with contextlib.suppress(OSError):
                 os.kill(pid, sign)
         until = time.monotonic() + 15
-        while left and (_taken() or any(_runs(p) for p in left)) and time.monotonic() < until:
+        while left and (_taken(PORT) or any(_runs(p) for p in left)) and time.monotonic() < until:
             time.sleep(0.2)
-    if _taken():
-        raise ConnectionError("another Mirage is open on this computer. Close it (or restart the computer), then click "
-                              "Start again")  # fmt: skip
 
 
-def answering() -> bool:
+def free_port() -> int:
+    """The port Mirage's dashboard gets: PORT, else the first free one after it (another program has PORT)."""
+    found = next((port for port in range(PORT, PORT + PORTS) if _free(port)), None)
+    if found is None:
+        raise ConnectionError("another program is in Mirage's place on this computer: restart the computer")
+    return found
+
+
+HERE = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # this computer is never reached through a proxy
+
+
+def answering(port: int = PORT) -> bool:
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=2):
+        with HERE.open(f"http://127.0.0.1:{port}/", timeout=2):
             return True
-    except (OSError, urllib.error.URLError):
+    except (OSError, http.client.HTTPException):
         return False
 
 
@@ -454,7 +704,12 @@ def _place_mac(bundle: Path) -> Path | None:
             shutil.rmtree(old, ignore_errors=True)
             if place.exists():
                 place.rename(old)
-            fresh.rename(place)
+            try:
+                fresh.rename(place)
+            except OSError:  # (the one that was there goes back)
+                if old.exists():
+                    old.rename(place)
+                raise
         except (OSError, subprocess.SubprocessError):
             shutil.rmtree(fresh, ignore_errors=True)
             continue
@@ -470,11 +725,13 @@ SETTLED = "windows-app.txt"  # in the app's folder: the copy that has its shortc
 def _powershell(script: str, **given: str) -> str:
     """What a PowerShell script printed ("" when it failed); `given` in its environment, so no path is ever read as
     part of the script."""
+    # (said in UTF-8: a name with an accent in a path reads back as it is)
+    script = "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}; " + script
     args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
     env = {**os.environ, **{f"MIRAGE_{k.upper()}": v for k, v in given.items()}}
     try:
-        return subprocess.run(args, env=env, capture_output=True, text=True, timeout=60,
-                              creationflags=NO_WINDOW).stdout or ""  # fmt: skip
+        return subprocess.run(args, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=60, creationflags=NO_WINDOW).stdout.removeprefix("\ufeff")  # fmt: skip
     except (OSError, subprocess.SubprocessError):
         return ""
 
@@ -588,7 +845,9 @@ def move_in() -> bool:
             os.remove(f"{fresh}:Zone.Identifier")
         if target.exists():
             _others(target, stop_hidden=True)
-        os.replace(fresh, target)  # (refused while the one there is open: this copy then stays where it is)
+        held(
+            lambda: os.replace(fresh, target)
+        )  # (refused while the one there is open: this copy then stays where it is)
     except OSError:
         with contextlib.suppress(OSError):
             fresh.unlink()
@@ -619,30 +878,38 @@ def set_up(host: str, user: str, pem: Path, tell: Any, new_admin: bool = False) 
     """A server set up over SSH with scripts/remote_access.sh: what it printed for the app (MIRAGE_KEY, CODE, HUB,
     ADDRESS); each step, Tailscale sign-in link and other line told as it comes (tell(kind, text))."""
     key = base() / "server-key.pem"  # (ssh refuses a key others can read, as a download from AWS usually is)
-    private_file(key, Path(pem).read_text(encoding="utf-8"))
     args = ["ssh", "-i", str(key), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o",
             "ConnectTimeout=20", "-o", "ServerAliveInterval=30", f"{user}@{host}", "bash -s"]  # fmt: skip
     flags = NO_WINDOW if sys.platform == "win32" else 0
     found: dict[str, str] = {}
-    process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, encoding="utf-8", errors="replace", creationflags=flags)  # fmt: skip
-    assert process.stdin is not None and process.stdout is not None
-    process.stdin.write(("export MIRAGE_NEW_ADMIN=1\n" if new_admin else "") + setup_script())
-    process.stdin.close()
-    for raw in process.stdout:
-        line = raw.strip()
-        said = re.match(r"^MIRAGE_(KEY|CODE|HUB|ADDRESS) (\S+)$", line)
-        if said:
-            found[said.group(1)] = said.group(2)
-        elif line.startswith("MIRAGE_STEP "):
-            tell("setup-step", line.removeprefix("MIRAGE_STEP "))
-        elif line == "MIRAGE_HAS_ADMIN":
-            found["HAS_ADMIN"] = "1"
-        elif login := LOGIN.search(line):
-            tell("setup-login", login.group(0))
-        elif line:
-            tell("setup-line", line)
-    code = process.wait()
+    last = ""
+    try:
+        private_file(key, Path(pem).read_text(encoding="utf-8"))
+        process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   creationflags=flags)  # fmt: skip
+        assert process.stdin is not None and process.stdout is not None
+        script = ("export MIRAGE_NEW_ADMIN=1\n" if new_admin else "") + setup_script()
+        with contextlib.suppress(OSError):  # (ssh gone already: what it printed says why)
+            process.stdin.write(script.encode())  # (bytes: as text, Windows would end each line its own way, which the
+            process.stdin.close()  # server's bash can't read)
+        for raw in process.stdout:
+            line = raw.decode("utf-8", "replace").strip()
+            said = re.match(r"^MIRAGE_(KEY|CODE|HUB|ADDRESS) (\S+)$", line)
+            if said:
+                found[said.group(1)] = said.group(2)
+            elif line.startswith("MIRAGE_STEP "):
+                tell("setup-step", line.removeprefix("MIRAGE_STEP "))
+            elif line == "MIRAGE_HAS_ADMIN":
+                found["HAS_ADMIN"] = "1"
+            elif login := LOGIN.search(line):
+                tell("setup-login", login.group(0))
+            elif line:
+                last = line
+                tell("setup-line", line)
+        code = process.wait()
+    finally:  # (the server's own key isn't left on this computer for whoever uses it next)
+        with contextlib.suppress(OSError):
+            held(lambda: key.unlink(missing_ok=True))
     if code:
-        raise RuntimeError(f"Setup stopped (code {code}): see the lines above")
+        raise RuntimeError(f"Setup stopped (code {code}): {last or 'see the lines above'}")
     return found

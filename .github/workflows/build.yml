@@ -23,6 +23,11 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install "pyinstaller==6.22.3" "segno==1.6.6" "certifi==2026.11.20" "pywebview==6.2.1"
+      # the app's work done for real: signing in, installs, updates, closes and kills, against a stand-in server (check.py)
+      - run: python check.py
+        timeout-minutes: 15
+        env:
+          PYTHONUTF8: "1"
       - run: pyinstaller --onefile --windowed --name Mirage-Strategies --icon Mirage.ico --add-data "remote_access.sh;." --add-data "icon.png;." --add-data "launcher.html;." window.py
       # the built app opened for real: its window, its screens, and a page like Mirage's in it (window.py self_test)
       - shell: pwsh
@@ -74,6 +79,11 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install "pyinstaller==6.22.3" "segno==1.6.6" "certifi==2026.11.20" "pywebview==6.2.1"
+      # the app's work done for real: signing in, installs, updates, closes and kills, against a stand-in server (check.py)
+      - run: python check.py
+        timeout-minutes: 15
+        env:
+          PYTHONUTF8: "1"
       - run: pyinstaller --windowed --name "Mirage Strategies" --icon Mirage.icns --add-data "remote_access.sh:." --add-data "icon.png:." --add-data "launcher.html:." window.py
       # the built app opened for real: its window, its screens, and a page like Mirage's in it (window.py self_test)
       - timeout-minutes: 5
