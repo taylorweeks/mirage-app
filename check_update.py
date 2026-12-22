@@ -250,7 +250,9 @@ def main() -> None:
             print(f"held, and started at {time.strftime('%H:%M:%S')}", flush=True)
             start()
             until("the app held by another program: the old build opens", lambda: is_build(1) and shows(place), 180)
-        print((updates.base() / "app.log").read_text(encoding="utf-8", errors="replace")[-2000:], flush=True)
+        said = updates.base() / "app.log"
+        print(said.read_text(encoding="utf-8", errors="replace")[-2000:] if said.exists() else "no app.log", flush=True)
+        print(sorted(str(p.relative_to(updates.base())) for p in updates.base().rglob("*") if p.is_file())[:40], flush=True)
         end()
     for seconds in (3.0, 9.0):  # (a power cut, or two)
         start()
