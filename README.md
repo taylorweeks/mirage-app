@@ -18,6 +18,7 @@ Download, open, paste your key. That's all.
 shortcut (the download is then deleted). A newer download opened later replaces it the same way.
 
 **Sign in.** Paste the key your admin gave you. Admins also type the 6-digit code from their authenticator app.
+The first time, the app shows your server's name and asks if it's yours: Mirage installs from that server.
 
 The first start installs Mirage (a few minutes). After that Mirage opens right in the app's window in seconds, and
 installs each update by itself. Closing the window stops Mirage. The **Mirage Strategies** menu has App status,

@@ -1,7 +1,8 @@
 #!/bin/bash
-# Run on the server over SSH by Settings > Server (mirage/remote.py) or the Mirage app's "Set up a server"
-# (launcher/): updates Mirage, installs Tailscale and signs the server in (its sign-in link shows as a button), serves
-# the dashboard on your tailnet only and the hub (where everyone signs in with their key) on the internet, then makes
+# Run on the server over SSH by the Mirage app's "Set up a server"
+# (launcher/): updates Mirage, installs Tailscale and signs the server in (its sign-in link shows as a button), opens
+# the hub (where everyone signs in with their key and code; the dashboard is reached only through it) on the
+# internet, then makes
 # the first admin's key. Says its results as MIRAGE_ADDRESS, MIRAGE_HUB, MIRAGE_KEY and MIRAGE_CODE lines.
 # Safe to run again: each step is skipped when it's done, and the first admin is made only once.
 set -euo pipefail
@@ -36,8 +37,8 @@ if ! sudo tailscale status >/dev/null 2>&1; then
   say "Sign in to Tailscale: press the button below"
   sudo tailscale up --ssh --hostname mirage-server
 fi
-say "Serving the dashboard on your tailnet (if asked, press the button below to turn on HTTPS)"
-sudo tailscale serve --bg 8765
+# The dashboard is reached only through the hub (key and code): an earlier setup's `tailscale serve` of it comes off
+sudo tailscale serve --https=443 off >/dev/null 2>&1 || true
 say "Opening the sign-in address to the internet (if asked, press the button below to allow Funnel)"
 sudo tailscale funnel --bg --https=8443 http://127.0.0.1:8767
 name=$(tailscale status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')

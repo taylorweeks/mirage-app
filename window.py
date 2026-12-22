@@ -8,12 +8,14 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,13 +29,20 @@ from mirage_app import (
     Saved,
     answering,
     base,
+    box,
     bundled,
     call,
     install,
+    misplaced,
     move_in,
     read_key,
+    server_name,
     set_up,
+    settle,
+    settled,
+    sign_out,
     start,
+    uninstall,
 )
 from webview.menu import Menu, MenuAction, MenuSeparator
 
@@ -59,6 +68,7 @@ class App:
         self.showing = 0  # which start of Mirage the window shows now: a stopped one's news is ignored
         self.ending = threading.Lock()  # (one Mirage at a time: the next starts once the last has ended)
         self.signing: object | None = None  # the sign-in waited on now
+        self.asked: tuple[str, str, str] | None = None  # the sign-in (key, code, hub) waiting on "Is this your server?"
         self.pem = ""  # the server's key file, chosen on Set up a server
         self.server: tuple[str, str, Path] | None = None
 
@@ -111,7 +121,18 @@ class App:
         self.show(screen="sign-in", key=key, error=error)
 
     def sign_in(self, key: str, code: str) -> None:
+        """Signs in with a key, once its server is one you've said yes to: anyone can make a key, and the app runs
+        what its server hands out. Asked the first time and whenever the server changes, before it's reached."""
         key, code = "".join(key.split()), "".join(code.split())
+        try:
+            hub, _ = read_key(key)
+        except ValueError as exc:
+            self.show(screen="sign-in", key=key, error=str(exc))
+            return
+        if hub != self.saved.get("hub"):
+            self.asked = (key, code, hub)
+            self.show(screen="server", server=server_name(hub), key=key)
+            return
         attempt = object()
         self.signing = attempt  # (an answer to an attempt given up on is ignored)
         self.show(screen="sign-in", key=key, busy=True)
@@ -127,10 +148,9 @@ class App:
 
         def work() -> None:
             try:
-                hub, _ = read_key(key)
                 found = call(f"{hub}/hub/sign-in", {"key": key, "code": code})
                 if self.signing is attempt:
-                    self.saved.set(key=key, hub=hub, session=found["session"], name=found["name"], role=found["role"],
+                    self.saved.set(key=key, session=found["session"], name=found["name"], role=found["role"],
                                    expires=found["expires"])  # fmt: skip
                 answer("")
             except (ValueError, ConnectionError) as exc:
@@ -145,11 +165,25 @@ class App:
         timer.daemon = True
         timer.start()
 
+    def trust_server(self) -> None:
+        """Yes, it's your server: kept, and the sign-in that asked goes on."""
+        if self.asked is None:
+            return
+        (key, code, hub), self.asked = self.asked, None
+        self.saved.set(hub=hub, session="")  # (a session with another server is never sent to this one)
+        self.sign_in(key, code)
+
     def sign_out(self) -> None:
         if not self.ask("Sign out? Mirage stops, and you'll need your key to sign in again."):
             return
         self.showing += 1  # (what the stopping Mirage says from here on isn't for the sign-in screen)
-        threading.Thread(target=self.end_mirage, daemon=True).start()
+        hub, session = self.saved.get("hub"), self.saved.get("session")
+
+        def leave() -> None:
+            self.end_mirage()  # (it still uses the session)
+            sign_out(hub, session)
+
+        threading.Thread(target=leave).start()  # (not a daemon: the app closed right after still says so)
         self.saved.forget()
         self.sign_in_screen()
 
@@ -297,7 +331,7 @@ class App:
         return self.window is None or bool(self.window.create_confirmation_dialog(APP, question))
 
 
-def notify(title: str, text: str) -> None:
+def notification(title: str, text: str) -> None:
     """A desktop notification (an alert from Mirage): the web view can't show its own."""
     try:
         if sys.platform == "darwin":
@@ -332,8 +366,7 @@ def copy(text: str) -> None:
 
 
 class Api:
-    """What the window's pages call (window.pywebview.api): the app's own screens, and Mirage's pages for its
-    desktop notifications. Only methods: the app itself is kept apart (_app), never handed to the page."""
+    """What the app's own screens call (launcher.html), through own() in page_functions."""
 
     def __init__(self, app: App) -> None:
         self._app = app
@@ -343,6 +376,9 @@ class Api:
 
     def sign_in(self, key: str, code: str = "") -> None:
         self._app.sign_in(str(key), str(code))
+
+    def trust_server(self) -> None:
+        self._app.trust_server()
 
     def sign_in_screen(self, key: str = "") -> None:
         self._app.sign_in_screen(str(key or self._app.saved.get("key")))
@@ -381,12 +417,38 @@ class Api:
     def copy(self, text: str) -> None:
         copy(str(text))
 
-    def notify(self, title: str, text: str = "") -> None:
-        threading.Thread(target=notify, args=(str(title)[:200], str(text)[:500]), daemon=True).start()
+
+PASS = secrets.token_urlsafe(32)  # new each start: what the app's own screens show to use Api (page_functions)
+
+
+def page_functions(app: App) -> list[Callable[..., Any]]:
+    """What a page in the window can call (window.pywebview.api). pywebview gives every page it loads the same
+    functions and never says which page is calling, so there are only two: notify, for Mirage's pages, and own, which
+    answers only the app's own screens: they alone hold PASS (launcher_html). Given to window.expose, never as js_api:
+    a page can call anything reachable from a js_api object, private or not (webview.util.js_bridge_call)."""
+    api = Api(app)
+
+    def notify(title: str, text: str = "") -> None:
+        threading.Thread(target=notification, args=(str(title)[:200], str(text)[:500]), daemon=True).start()
+
+    def own(key: str, name: str, args: list[Any]) -> Any:
+        if not secrets.compare_digest(str(key).encode(), PASS.encode()) or name.startswith("_"):
+            raise PermissionError("Only the app's own screens can do that")
+        return getattr(api, name)(*args)
+
+    return [notify, own]
 
 
 def launcher_html() -> str:
-    return bundled("launcher.html").read_text(encoding="utf-8")
+    return bundled("launcher.html").read_text(encoding="utf-8").replace("{pass}", PASS)
+
+
+def open_window(app: App, **options: Any) -> Any:
+    """The app's window, on its own screens."""
+    make: Any = cast(Any, webview).create_window  # (its type isn't wholly given)
+    app.window = make(APP, html=launcher_html(), **options)
+    app.window.expose(*page_functions(app))
+    return app.window
 
 
 def menu(app: App) -> list[Menu]:
@@ -409,23 +471,55 @@ def gui() -> Any:
     return "edgechromium" if sys.platform == "win32" else None
 
 
-def main() -> None:
-    if move_in():  # opened from the download: now in Applications (Mac) or your programs folder (Windows)
-        return
-    app = App()
-    make: Any = cast(Any, webview).create_window  # (its type isn't wholly given)
-    app.window = make(
-        APP, html=launcher_html(), js_api=Api(app), width=1360, height=880, min_size=(480, 520), text_select=True,
-        background_color="#0a0a0b", confirm_close=True,
-    )  # fmt: skip
-    app.begin()
+OPENS_SECONDS = 45.0  # the window not shown this long after opening the app: said, never left running unseen
+LOOKS: dict[str, Any] = {"width": 1360, "height": 880, "min_size": (480, 520), "text_select": True,
+                         "background_color": "#0a0a0b", "confirm_close": True}  # fmt: skip
+
+
+def run_window(app: App, storage: Path, work: Callable[[], None] | None = None) -> None:
+    """The window, until it's closed (the build's own check opens this very one: self_test)."""
     webview.settings["ALLOW_DOWNLOADS"] = True  # (reports, results, backups: each to where you choose)
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True  # (an exchange's page opens in your browser)
-    storage = base() / "window"  # (what Mirage's pages remember: the tab you were on, your filters)
     storage.mkdir(parents=True, exist_ok=True)
-    try:
-        webview.start(gui=gui(), private_mode=False, storage_path=str(storage), menu=menu(app),
-                      icon=str(bundled("icon.png")), localization=CLOSE_WORDS)  # fmt: skip
+    shown = threading.Event()
+    app.window.events.shown += lambda: shown.set()
+
+    def watch() -> None:
+        if not shown.wait(OPENS_SECONDS):
+            missing(RuntimeError(f"it didn't open: {base() / LOG} says more"))
+            os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+    # Windows takes the app's own icon (its window refuses a .png, and never opens)
+    icon = None if sys.platform == "win32" else str(bundled("icon.png"))
+    webview.start(work, gui=gui(), private_mode=False, storage_path=str(storage), menu=menu(app), icon=icon,
+                  localization=CLOSE_WORDS)  # fmt: skip
+
+
+LOG = "app.log"  # what went wrong in the app itself, in its folder (Mirage's own console: home/mirage.log)
+
+
+def keep_log() -> None:
+    """What the app prints, its errors above all, kept in LOG: built for Windows it has nowhere to print to."""
+    if getattr(sys, "frozen", False) and sys.stderr is None:
+        with contextlib.suppress(OSError):
+            sys.stdout = sys.stderr = (base() / LOG).open("w", encoding="utf-8", buffering=1)
+
+
+def main() -> None:
+    keep_log()
+    if sys.platform == "win32" and "--uninstall" in sys.argv:
+        uninstall("--quiet" in sys.argv)
+        return
+    if move_in():  # opened from the download: now in Applications (Mac) or your programs folder (Windows)
+        return
+    if sys.platform == "win32" and getattr(sys, "frozen", False) and not misplaced() and not settled():
+        threading.Thread(target=settle, args=(Path(sys.executable).resolve(),), daemon=True).start()
+    app = App()
+    open_window(app, **LOOKS)
+    app.begin()
+    try:  # (its storage: what Mirage's pages remember, the tab you were on, your filters)
+        run_window(app, base() / "window")
     except Exception as exc:  # (Windows without Edge's web view: rare, but said rather than nothing)
         missing(exc)
     app.showing += 1  # the window closed: Mirage stopped (it gets its few seconds to save)
@@ -436,17 +530,33 @@ def missing(exc: Exception) -> None:
     text = (f"Mirage couldn't open its window ({exc}). On Windows, install Microsoft Edge WebView2 from "
             "go.microsoft.com/fwlink/p/?LinkId=2124703, then open Mirage again.")  # fmt: skip
     if sys.platform == "win32":
-        import ctypes
-
-        ctypes.windll.user32.MessageBoxW(0, text, APP, 0x10)  # pyright: ignore[reportAttributeAccessIssue]
+        box(text, 0x10)
         webbrowser.open("https://go.microsoft.com/fwlink/p/?LinkId=2124703")
     else:
         print(text, file=sys.stderr)
 
 
+# self_test's page asking for the app's functions as pywebview's own code does, whatever names it was given: what each
+# answered (true: a refusal), and the names it has
+PROBE = """(() => {
+  const answers = {}, bridge = window.pywebview;
+  const done = () => { window.probed = { names: Object.keys(bridge.api).sort(), answers }; };
+  const ask = (name, args) => {
+    bridge._returnValuesCallbacks[name] = { probe: (said) => {
+      answers[name] = !!said.isError;
+      if (name === "own") setTimeout(done, 1000); // (asked last: the others have had their chance by then)
+    } };
+    bridge._jsApiCallback(name, args, "probe");
+  };
+  ["poll", "sign_in_screen", "_app.poll", "own.__self__.poll", "notify.__globals__.keys"].forEach((n) => ask(n, [-1]));
+  ask("own", ["", "poll", [-1]]);
+})()"""
+
+
 def self_test(out: Path) -> int:
     """The built app checked on the machine that builds it (build.yml): its window opens, its own screen draws and
-    talks to the app, and a page from 127.0.0.1 (as Mirage's are) gets the bridge and keeps what it stores."""
+    talks to the app, and a page from 127.0.0.1 (as Mirage's are) gets notify, keeps what it stores and can't use the
+    app's own functions, each time one replaces the other."""
     import http.server
     import socketserver
 
@@ -468,10 +578,9 @@ def self_test(out: Path) -> int:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     app = App.__new__(App)  # (no sign-in, no Mirage: only the window's own parts)
     app.lock, app.version, app.details, app.on_dashboard, app.mirage = threading.Lock(), 0, [], False, None
-    app.view = {"screen": "sign-in", "key": "", "error": ""}
-    make: Any = cast(Any, webview).create_window
-    window: Any = make(APP, html=launcher_html(), js_api=Api(app), width=900, height=700)
-    app.window = window
+    app.view = {"screen": "sign-in", "key": "the-saved-key", "error": ""}
+    window = open_window(app, **LOOKS)
+    page = f"http://127.0.0.1:{server.server_address[1]}/"
 
     def wait(script: str, seconds: float = 30) -> Any:
         end = time.time() + seconds
@@ -485,29 +594,43 @@ def self_test(out: Path) -> int:
             time.sleep(0.5)
         return None
 
+    def shut_out() -> bool:
+        """The page tries the app's functions, by name and past the names it's given: every answer is a refusal, and
+        own's comes (so the way it asks does reach the app)."""
+        window.evaluate_js(PROBE)
+        got = json.loads(wait("window.probed && JSON.stringify(window.probed)") or "{}")
+        found.setdefault("probes", []).append(got)
+        return got.get("names") == ["notify", "own"] and set(got["answers"]) == {"own"} and got["answers"]["own"]
+
     def run() -> None:
         try:
-            found["bridge"] = bool(wait("!!(window.pywebview && window.pywebview.api && window.pywebview.api.poll)"))
-            found["draws"] = bool(wait("!!document.getElementById('sign-in')"))
+            found["bridge"] = bool(wait("!!(window.pywebview && window.pywebview.api && window.pywebview.api.own)"))
+            found["draws"] = wait("document.getElementById('key')?.value") == "the-saved-key"
             app.show(screen="setup", user="ubuntu", pem="")
             found["redraws"] = bool(wait("!!document.getElementById('setup')"))
-            window.load_url(f"http://127.0.0.1:{server.server_address[1]}/")
-            found["page_bridge"] = bool(wait("!!(window.pywebview && window.pywebview.api && "
-                                             "window.pywebview.api.notify)"))  # fmt: skip
+            window.load_url(page)
+            found["page_bridge"] = bool(wait("!!(document.getElementById('d') && window.pywebview.api.notify)"))
+            shut = shut_out()
+            window.load_html(launcher_html())
+            found["draws_again"] = bool(wait("!!document.getElementById('setup')"))
+            window.load_url(page)
+            wait("!!document.getElementById('d')")
+            found["page_shut_out"] = shut and shut_out()
             found["storage"] = wait("(localStorage.setItem('mirage-test', '1'), "
                                     "localStorage.getItem('mirage-test') === '1')") is True  # fmt: skip
         except Exception as exc:
             found["error"] = repr(exc)
         finally:
             out.write_text(json.dumps(found, indent=1))
+            window.confirm_close = False
             window.destroy()
 
     storage = Path(os.environ.get("TMPDIR", "/tmp") if sys.platform != "win32" else os.environ["TEMP"]) / "mirage-test"
-    storage.mkdir(parents=True, exist_ok=True)
-    webview.start(run, gui=gui(), private_mode=False, storage_path=str(storage))
+    run_window(app, storage, run)
     server.shutdown()
     print(out.read_text() if out.exists() else "{}")
-    passed = out.exists() and all(found.get(k) for k in ("bridge", "draws", "redraws", "page_bridge", "storage"))
+    checks = ("bridge", "draws", "redraws", "page_bridge", "draws_again", "page_shut_out", "storage")
+    passed = out.exists() and all(found.get(k) for k in checks)
     return 0 if passed else 1
 
 
