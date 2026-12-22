@@ -44,6 +44,7 @@ import segno
 if __name__ != "__main__": raise SystemExit  # (a helper process)
 home = pathlib.Path(os.environ["MIRAGE_HOME"])
 print("Zo\\u00eb \\u65e5\\u672c \\u2192")  # (its console takes any letter)
+if (home / "ends").exists(): os._exit(3)
 class Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(os.environ["MIRAGE_VERSION"].encode())
@@ -157,7 +158,8 @@ def main() -> None:
         time.sleep(600)
     port, home = mirage_app.PORT, mirage_app.home_of("researcher")
     app = signed_in(hub)
-    until("signed in, installed and running", lambda: runs(app, "one"), 400)
+    until("signed in", lambda: runs(app, "one") or app.view.get("state") == "stopped", 400)
+    until("installed and running", lambda: runs(app, "one"), 2)  # (else what went wrong is said at once)
     second = signed_in(hub)
     until("a second window waits", lambda: "another window" in str(second.view.get("status")))
     app.close()
@@ -174,9 +176,21 @@ def main() -> None:
     process = second.mirage
     assert process is not None
     process.kill()
-    until("Mirage killed: said", lambda: second.view.get("state") == "stopped", 10)
+    until(
+        "Mirage killed: it's started again by itself", lambda: second.mirage is not process and runs(second, "one"), 20
+    )
+    (home / "ends").touch()  # (a Mirage that ends as it starts)
+    assert second.mirage is not None
+    second.mirage.kill()
+    until("one that keeps stopping is given up on, and said", lambda: second.view.get("state") == "stopped", 90)
+    (home / "ends").unlink()
+    time.sleep(1)
+    assert second.mirage.poll() is not None
     second.start_mirage()
-    until("started again", lambda: runs(second, "one"))
+    until("started again by hand", lambda: runs(second, "one"), 90)
+    assert second.mirage is not None
+    second.mirage.kill()
+    time.sleep(0.2)  # (closed just as it's being started again)
     second.close()
     until("closed, every sign-in is over", lambda: not sessions, 5)
     until("and nothing has the port", lambda: quiet(port), 10)

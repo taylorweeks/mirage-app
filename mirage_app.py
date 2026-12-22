@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -180,6 +181,12 @@ def proves(key: str) -> str:
     """A key's hash, all of it that's held while the app is open, in memory alone: it signs no one in, but proves to
     the server that the key was typed here (mirage/hub.py: proof)."""
     return hashlib.sha256(read_key(key)[1].encode()).hexdigest()
+
+
+def opens(key: str) -> str:
+    """What opens the exchange keys kept on this computer (mirage/homekeys.py): worked out of the key itself, never of
+    its hash, which the server has. In memory alone, and handed to Mirage on its input (start)."""
+    return hmac.new(read_key(key)[1].encode(), b"mirage: the exchange keys on this computer", "sha256").hexdigest()
 
 
 def server_name(hub: str) -> str:
@@ -363,7 +370,7 @@ def install(hub: str, session: str, say: Any) -> tuple[Path, str]:
     say("Asking your server for the newest Mirage")
     here = installed()
     try:
-        version = str(call(f"{hub}/hub/app", session=session)["version"])
+        version = str(call(f"{hub}/hub/app", session=session, timeout=10)["version"])  # (what's here starts then)
     except Refused:
         raise
     except (ValueError, ConnectionError):  # the server unreachable (offline, or it's restarting): the installed one
@@ -508,7 +515,7 @@ def start(folder: Path, version: str, saved: Saved, port: int = PORT) -> subproc
            "MIRAGE_ROLE": saved.get("role") or "researcher", "MIRAGE_HUB_URL": saved.get("hub"),
            "MIRAGE_HUB_SESSION": saved.get("session"), "MIRAGE_HUB_KEY_HASH": saved.get("proves"),
            "MIRAGE_HUB_NAME": saved.get("name"), "MIRAGE_VERSION": version, "MIRAGE_LAUNCHER": "1",
-           "MIRAGE_PORT": str(port), "MIRAGE_TIED": "1", "PYTHONUNBUFFERED": "1",
+           "MIRAGE_PORT": str(port), "MIRAGE_TIED": "1", "MIRAGE_TOLD": "1", "PYTHONUNBUFFERED": "1",
            "PYTHONIOENCODING": "utf-8:replace"}  # fmt: skip
     path = home / "mirage.log"
     with contextlib.suppress(OSError):
@@ -517,18 +524,28 @@ def start(folder: Path, version: str, saved: Saved, port: int = PORT) -> subproc
     flags = NO_WINDOW if sys.platform == "win32" else 0
     with path.open("ab") as log:
         # (stdin: a pipe that closes with the app, however it ends: Mirage ends with it, MIRAGE_TIED)
-        return subprocess.Popen([str(_python()), *STARTED], cwd=folder, env=env,
-                                stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
-                                creationflags=flags)  # fmt: skip
+        process = subprocess.Popen([str(_python()), *STARTED], cwd=folder, env=env,
+                                   stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+                                   creationflags=flags)  # fmt: skip
+    # (its first line: never in its environment, which its helper processes get too. An older Mirage reads past it)
+    if process.stdin is not None:
+        with contextlib.suppress(OSError):
+            process.stdin.write(json.dumps({"opens": saved.get("opens")}).encode() + b"\n")
+            process.stdin.flush()
+    return process
 
 
-def end(process: subprocess.Popen[bytes]) -> None:
-    """Mirage stopped, what it has saved first: told the app is gone (its input closes), waited on, then killed."""
+TRADING_SECONDS = 45.0  # one that trades from this computer gets this long to take its orders off as it ends
+
+
+def end(process: subprocess.Popen[bytes], trading: bool = False) -> None:
+    """Mirage stopped, what it has saved first: told the app is gone (its input closes), waited on, then killed.
+    `trading`: a run goes on in it, so it has orders to take off first."""
     with contextlib.suppress(OSError):
         if process.stdin is not None:
             process.stdin.close()
     # (an older Mirage doesn't see its input close: asked to stop soon, but later on Windows, where that's a kill)
-    unasked = 15.0 if sys.platform == "win32" else 3.0
+    unasked = TRADING_SECONDS if trading else 15.0 if sys.platform == "win32" else 3.0
     for ask, seconds in ((lambda: None, unasked), (process.terminate, 12.0), (process.kill, 20.0)):
         ask()
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -668,6 +685,17 @@ def answering(port: int = PORT) -> bool:
         return False
 
 
+def runs(port: int) -> tuple[str, int]:
+    """The run going on in Mirage on this computer ("wet", "dry"), "" for none (or an older Mirage, or no answer), and
+    how many positions nobody sells as planned once it ends."""
+    try:
+        with HERE.open(f"http://127.0.0.1:{port}/app/trading", timeout=2) as r:
+            said = json.loads(r.read(1000))
+            return str(said["run"]), int(said.get("exits") or 0)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        return "", 0
+
+
 WINDOWS_EXE = "Mirage-Strategies.exe"  # the Windows download (launcher/build.yml: --name)
 MAC_VOLUME = Path("/Volumes") / APP  # the Mac download, opened (launcher/build.yml: -volname)
 
@@ -693,7 +721,7 @@ def misplaced() -> bool:
         bundle = _bundle(exe)
         return bundle is not None and bundle.parent not in (Path("/Applications"), Path.home() / "Applications")
     if sys.platform == "win32":
-        return os.path.normcase(exe.parent) != os.path.normcase(home_of_apps())
+        return os.path.normcase(exe.parent) != os.path.normcase(home_of_apps().resolve())
     return False
 
 
@@ -769,7 +797,7 @@ def settle(exe: Path) -> None:
         name=APP, exe=str(exe), listed=LISTED,
     )  # fmt: skip
     with contextlib.suppress(OSError):
-        (base() / SETTLED).write_text(str(exe), encoding="utf-8")
+        (base() / SETTLED).write_text(str(exe.resolve()), encoding="utf-8")
 
 
 def settled() -> bool:

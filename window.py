@@ -40,10 +40,13 @@ from mirage_app import (
     free_port,
     home_of,
     install,
+    installed,
     misplaced,
     move_in,
+    opens,
     proves,
     read_key,
+    runs,
     server_name,
     set_up,
     settle,
@@ -56,11 +59,23 @@ from mirage_app import (
 from webview.menu import Menu, MenuAction, MenuSeparator
 
 SIGN_IN_SECONDS = 45  # signing in given up on after this long, whatever it's waiting on
+# Mirage ended without being asked to (killed, crashed, out of memory; by its guard, when a strategy froze it) is
+# started again: at once, then after these many seconds; given up on after ENDS_MOST ends within ENDS_WITHIN
+AGAIN_AFTER = (0.0, 2.0, 5.0, 15.0)
+ENDS_MOST, ENDS_WITHIN = len(AGAIN_AFTER) + 1, 300.0
+UPDATE_UP_SECONDS = (
+    60.0  # one that ends to be updated sooner than this after it started counts too (its guard's code on
+)
+# Windows is the same)
 SIGNED_IN_SECONDS = 60.0  # how often the server is asked whether this sign-in is still good (an admin can end it)
 CLOSE_SECONDS = 15.0  # telling the server the app has signed out is given up on after this long, closed
 DETAIL_LINES = 300  # the Details box keeps this many of the latest lines
 CLOSE_WORDS = {"global.quitConfirmation": "Close Mirage? It stops until you open the app again.",
                "global.quit": "Close"}  # fmt: skip
+# ...while a run trades Kalshi from this computer
+TRADES_WORDS = {"wet": "Close Mirage? Kalshi trading stops, and its orders come off.",
+                "dry": "Close Mirage? The dry run on Kalshi stops."}  # fmt: skip
+TRADES_SECONDS = 2.0  # whether one does is asked of Mirage this often
 
 
 class Left(Exception):
@@ -81,6 +96,8 @@ class App:
         self.mirage: subprocess.Popen[bytes] | None = None
         self.showing = 0  # which start of Mirage the window shows now: a stopped one's news is ignored
         self.closed = False
+        self.leaves = ""  # what closing leaves unsold, in words (says_as_it_closes)
+        self.trades = ""  # the run Mirage has going on this computer ("wet", "dry"), as last heard
         self.quits: Any = None  # (a Mac's watch for Quit, kept: close_as_it_quits)
         self.port = PORT  # Mirage's dashboard's, this time
         self.ending = threading.Lock()  # (one Mirage at a time: the next starts once the last has ended)
@@ -191,9 +208,8 @@ class App:
                 if waited := self.signing is attempt:
                     self.signing = None
                     if found:
-                        self.saved.set(
-                            **{k: found[k] for k in ("session", "name", "role", "expires")}, proves=proves(key)
-                        )
+                        self.saved.set(**{k: found[k] for k in ("session", "name", "role", "expires")},
+                                       proves=proves(key), opens=opens(key))  # fmt: skip
             if not waited:
                 if found:  # (given up on meanwhile: signed in to nothing)
                     sign_out(hub, found["session"])
@@ -228,7 +244,9 @@ class App:
         self.sign_in(key, code)
 
     def sign_out(self) -> None:
-        if not self.ask("Sign out? Mirage stops, and you'll need your key to sign in again."):
+        stops = {"wet": "Kalshi trading stops, its orders come off,", "dry": "The dry run on Kalshi stops,"}
+        if not self.ask(f"Sign out? {stops.get(self.trades, 'Mirage stops,')} and you'll need your key to sign in "
+                        f"again.{self.leaves}"):  # fmt: skip
             return
         with self.placing:
             self.showing += 1  # (what the stopping Mirage says from here on isn't for the sign-in screen)
@@ -256,7 +274,11 @@ class App:
         threading.Thread(target=self.keep_running, args=(self.showing,), daemon=True).start()
 
     def keep_running(self, run: int) -> None:
-        """Install, start, and start again on each update, until the window closes or signs out (a newer run)."""
+        """Install, start, and start again on each update, and whenever Mirage ends without being asked to (its resting
+        orders wait on it), until the window closes or signs out (a newer run)."""
+        ends: list[float] = []  # when it ended by itself, lately
+        updates: list[float] = []  # and when it ended to be updated, just started (never making a crash wait longer)
+        quick = doubted = False  # `quick`: what's installed here is started, the server not asked first
 
         def say(text: str) -> None:
             if run != self.showing:
@@ -269,6 +291,28 @@ class App:
                 self.to_launcher()
                 self.change(state="stopped", status=status)
 
+        def again(why: str, ends: list[float] = ends) -> bool:
+            """Waits its turn to be started again (AGAIN_AFTER); False when it has ended too often."""
+            now = time.monotonic()
+            ends[:] = [*(t for t in ends if now - t < ENDS_WITHIN), now]
+            if len(ends) >= ENDS_MOST:
+                return False
+            self.to_launcher()
+            self.change(state="starting")
+            say(f"{why}: starting it again")
+            while time.monotonic() - now < AGAIN_AFTER[len(ends) - 1]:
+                if run != self.showing:
+                    raise Left
+                time.sleep(0.1)
+            return True
+
+        def gave_up(why: str, ends: list[float] = ends) -> None:
+            if run == self.showing:
+                stopped(f"{why}, {len(ends)} times in a few minutes, so it isn't started again by itself. Its console: "
+                        f"{home_of(str(self.saved.get('role'))) / 'mirage.log'}")  # fmt: skip
+                threading.Thread(target=notification, args=(APP, "Mirage keeps stopping: nothing trades here until "
+                                                            "you click Start again"), daemon=True).start()  # fmt: skip
+
         self.end_mirage()  # (the one before, or its install)
         with self.running:
             while run == self.showing:
@@ -278,38 +322,51 @@ class App:
                         while not self.turn.take() and run == self.showing:
                             time.sleep(0.5)
                     end_leftover()  # (it has files here in use, too)
-                    folder, version = install(self.saved.get("hub"), self.saved.get("session"), say)
+                    here = installed() if quick else None
+                    folder, version = here or install(self.saved.get("hub"), self.saved.get("session"), say)
                     say("Starting Mirage")
                     with self.ending:  # (signed out or closed until now: never started; from now on: ended)
                         if run != self.showing:
                             return
                         self.port = free_port()
                         process = self.mirage = start(folder, version, self.saved, self.port)
+                    began = time.monotonic()
                     answered = self.wait_for_it(process, version, run)
                     code = self.watch(process, run)
-                    if code == RESTART_CODE:
+                    if run != self.showing:
+                        return
+                    why = f"Mirage stopped by itself (code {code})"
+                    quick = code != RESTART_CODE
+                    if not quick:
+                        if time.monotonic() - began < UPDATE_UP_SECONDS and not again(why, updates):
+                            return gave_up(why, updates)
                         if run == self.showing:
                             self.to_launcher()
                             self.change(state="starting")
                         say("Updating Mirage")
                         continue
-                    if code and not answered and run == self.showing:
+                    if not again(why):
+                        return gave_up(why)
+                    if not answered and len(ends) > 1 and not doubted:  # (twice: more than one odd start)
+                        doubted = True
                         doubt()
-                    log = home_of(str(self.saved.get("role"))) / "mirage.log"
-                    stopped(f"Mirage stopped (code {code}). Its console: {log}")
-                    return
                 except Left:
                     return
                 except Refused as exc:  # the hub turned the session down: sign in again
                     if run == self.showing:
-                        self.saved.set(session="", proves="")
+                        self.saved.set(session="", proves="", opens="")
                         self.sign_in_screen(error=f"Sign in again: {exc}")
                         self.end_mirage()
                         self.turn.let_go()
                     return
                 except Exception as exc:  # shown; tried again with Start again
                     full = "No space left" in str(exc) or "not enough space" in str(exc)  # (a Mac's words, Windows')
-                    why = "this computer's disk is full. Free 2 GB, then click Start again" if full else exc
+                    why = "this computer's disk is full. Free 2 GB, then click Start again" if full else str(exc)
+                    try:
+                        if ends and again(f"Mirage couldn't start ({why})"):  # (it was running: not left stopped yet)
+                            continue
+                    except Left:
+                        return
                     stopped(f"Couldn't start Mirage: {why}")
                     return
 
@@ -332,8 +389,13 @@ class App:
         """How Mirage ended, once it has. The server is asked now and then whether this sign-in is still good: when an
         admin has ended it, Refused."""
         while True:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                return process.wait(SIGNED_IN_SECONDS)
+            until = time.monotonic() + SIGNED_IN_SECONDS
+            while time.monotonic() < until:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    code = process.wait(TRADES_SECONDS)
+                    self.says_as_it_closes("")
+                    return code
+                self.says_as_it_closes(*runs(self.port))
             for again in (True, False):  # (asked twice: one odd answer signs no one out)
                 try:
                     call(f"{self.saved.get('hub')}/hub/me", session=self.saved.get("session"))
@@ -347,6 +409,17 @@ class App:
                 except (ValueError, ConnectionError):  # (out of reach: asked again later)
                     break
 
+    def says_as_it_closes(self, trades: str, exits: int = 0) -> None:
+        """The window asks before it closes; what it says then goes by whether a run trades here (`trades`), and
+        whether it leaves positions nobody then sells as planned (`exits` of them)."""
+        self.trades = trades
+        self.leaves = "" if not exits else (" " + ("1 open position" if exits == 1 else f"{exits} open positions")
+                                            + " won't be sold as planned: held to settlement.")  # fmt: skip
+        words = getattr(self.window, "localization", None)
+        if isinstance(words, dict):
+            usual = CLOSE_WORDS["global.quitConfirmation"]
+            words["global.quitConfirmation"] = TRADES_WORDS.get(trades, usual) + self.leaves
+
     def end_mirage(self) -> None:
         """The running Mirage (and an install under way) stopped and waited on (end). Never from the window's own
         thread while the window is shown: it would freeze while Mirage saves what it has."""
@@ -355,7 +428,7 @@ class App:
             process = self.mirage
             if process is None or process.poll() is not None:
                 return
-            end(process)
+            end(process, trading=bool(self.trades))
 
     # setting a server up ---------------------------------------------------------------------------------------
 
