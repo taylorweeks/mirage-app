@@ -1,19 +1,41 @@
-# Builds Mirage-Strategies.exe (Windows) and Mirage-Strategies.dmg (Mac, Apple silicon) and publishes them as the "latest" release, whose
+# Builds Mirage-Strategies.exe (Windows) and Mirage-Strategies.dmg (Mac, Apple silicon) and publishes them as the newest release, whose
 # files are then at releases/latest/download/Mirage-Strategies.exe and .../Mirage-Strategies.dmg. Runs on each push to main, or by hand.
 # (This is the app's public repository: it holds only the app, never Mirage itself, which the app downloads from
 # your server once a key is entered.)
+# The apps out there update themselves from that release (updates.py), each to a higher number than its own: this
+# workflow's run number, which starts again from 1 if this file is ever renamed (then no app would update).
+# A push to "try", or a run by hand on another branch, does all of it but publishes a prerelease, which no app looks at.
 name: Build Mirage
 on:
   push:
-    branches: [main]
+    branches: [main, try]
   workflow_dispatch:
 permissions:
   contents: read # (only the release job may write: the builds run other people's code)
 concurrency:
-  group: build
+  group: build-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  key:
+    # the public half of the key releases are signed with (the secret MIRAGE_UPDATE_KEY; none: nothing's signed)
+    runs-on: ubuntu-latest
+    outputs:
+      public: ${{ steps.key.outputs.public }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - id: key
+        env:
+          MIRAGE_UPDATE_KEY: ${{ github.ref == 'refs/heads/main' && secrets.MIRAGE_UPDATE_KEY || '' }}
+        run: |
+          public=$(python release.py key)
+          echo "public=$public" >> "$GITHUB_OUTPUT"
   windows:
+    needs: key
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -28,7 +50,8 @@ jobs:
         timeout-minutes: 15
         env:
           PYTHONUTF8: "1"
-      - run: pyinstaller --onefile --windowed --name Mirage-Strategies --icon Mirage.ico --add-data "remote_access.sh;." --add-data "icon.png;." --add-data "launcher.html;." window.py
+      - run: python release.py stamp ${{ github.run_number }} ${{ github.sha }} "${{ needs.key.outputs.public }}"
+      - run: pyinstaller --onefile --windowed --name Mirage-Strategies --icon Mirage.ico --add-data "remote_access.sh;." --add-data "icon.png;." --add-data "launcher.html;." --add-data "build.json;." window.py
       # the built app opened for real: its window, its screens, and a page like Mirage's in it (window.py self_test)
       - shell: pwsh
         timeout-minutes: 5
@@ -65,11 +88,17 @@ jobs:
           Get-Process Mirage* | Stop-Process -Force; Start-Sleep 2
           Start-Process $there -ArgumentList "--uninstall", "--quiet"
           Until "it's uninstalled" 40 { -not (Test-Path (Split-Path $there)) -and -not (Test-Path $listed) }
+      # the app updating itself: an old build to a new one, broken ones left, bad downloads refused (check_update.py)
+      - run: python check_update.py
+        timeout-minutes: 50
+        env:
+          PYTHONUTF8: "1"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows
           path: dist/Mirage-Strategies.exe
   mac:
+    needs: key
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -84,28 +113,96 @@ jobs:
         timeout-minutes: 15
         env:
           PYTHONUTF8: "1"
-      - run: pyinstaller --windowed --name "Mirage Strategies" --icon Mirage.icns --add-data "remote_access.sh:." --add-data "icon.png:." --add-data "launcher.html:." window.py
+      - run: python release.py stamp ${{ github.run_number }} ${{ github.sha }} "${{ needs.key.outputs.public }}"
+      - run: pyinstaller --windowed --name "Mirage Strategies" --icon Mirage.icns --add-data "remote_access.sh:." --add-data "icon.png:." --add-data "launcher.html:." --add-data "build.json:." window.py
       # the built app opened for real: its window, its screens, and a page like Mirage's in it (window.py self_test)
       - timeout-minutes: 5
         run: |
           "dist/Mirage Strategies.app/Contents/MacOS/Mirage Strategies" --self-test "$RUNNER_TEMP/self-test.json"
           cat "$RUNNER_TEMP/self-test.json"
-      - run: hdiutil create -volname "Mirage Strategies" -srcfolder "dist/Mirage Strategies.app" -ov -format UDZO Mirage-Strategies.dmg
+      - run: |
+          for i in 1 2 3 4 5; do # (now and then "Resource busy" on GitHub's Macs)
+            hdiutil create -volname "Mirage Strategies" -srcfolder "dist/Mirage Strategies.app" -ov -format UDZO Mirage-Strategies.dmg && exit 0
+            sleep 10
+          done
+          exit 1
+      # the app updating itself: an old build to a new one, broken ones left, bad downloads refused (check_update.py)
+      - run: python check_update.py
+        timeout-minutes: 50
+        env:
+          PYTHONUTF8: "1"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mac
           path: Mirage-Strategies.dmg
-  release:
-    needs: [windows, mac]
+  found:
+    # whether there's a Mac build: GitHub has no Mac free at times, and Windows doesn't wait for one. One that failed
+    # stops the release (release.py mac)
+    needs: windows
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+      actions: read
+    outputs:
+      mac: ${{ steps.mac.outputs.mac }}
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-      - env:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - id: mac
+        env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release delete latest --yes --cleanup-tag || true
-          gh release create latest windows/Mirage-Strategies.exe mac/Mirage-Strategies.dmg --title "Mirage Strategies" --target "$GITHUB_SHA" \
-            --notes "Download Mirage-Strategies.exe (Windows) or Mirage-Strategies.dmg (Mac), open it and paste your key."
+          mac=$(python release.py mac)
+          echo "Mac: $mac"
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+  release:
+    needs: [windows, found]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref == 'refs/heads/main' && 'build' || 'test' }}-${{ github.run_number }}.${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - run: python release.py publish "$TAG" ${{ github.run_number }} "$GITHUB_SHA" windows/Mirage-Strategies.exe ${{ needs.found.outputs.mac == 'built' && 'mac/Mirage-Strategies.dmg' || '' }}
+        env:
+          MIRAGE_UPDATE_KEY: ${{ github.ref == 'refs/heads/main' && secrets.MIRAGE_UPDATE_KEY || '' }}
+      # what's out now, asked for and downloaded from GitHub as the app does
+      - run: python check_update.py --released "$TAG" Mirage-Strategies.exe ${{ needs.found.outputs.mac == 'built' && 'Mirage-Strategies.dmg' || '' }}
+  release-mac:
+    # a Mac came free after all: its app goes out too, beside the Windows one
+    needs: [mac, found, release]
+    if: needs.found.outputs.mac == 'none'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref == 'refs/heads/main' && 'build' || 'test' }}-${{ github.run_number }}.${{ github.run_attempt }}-mac
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - run: python release.py publish "$TAG" ${{ github.run_number }} "$GITHUB_SHA" mac/Mirage-Strategies.dmg
+        env:
+          MIRAGE_UPDATE_KEY: ${{ github.ref == 'refs/heads/main' && secrets.MIRAGE_UPDATE_KEY || '' }}
+      # what's out now, asked for and downloaded from GitHub as the app does
+      - run: python check_update.py --released "$TAG" Mirage-Strategies.dmg

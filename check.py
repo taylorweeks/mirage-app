@@ -39,11 +39,11 @@ FILES = {
     "mirage/update.py": "def place_core(): pass\ndef tidy_cores(): pass\n",
     # Mirage as the app sees it: answers on its port, ends (saving first) when its input closes, and with 75 to update
     "mirage/__main__.py": """
-import http.server, multiprocessing, os, pathlib, sys, threading, time
+import http.server, multiprocessing, os, pathlib, socketserver, sys, threading, time
 import segno
 if __name__ != "__main__": raise SystemExit  # (a helper process)
 home = pathlib.Path(os.environ["MIRAGE_HOME"])
-print("Zo\\u00eb \\u65e5\\u672c \\u2192")  # (its console takes any letter)
+print(time.strftime("%H:%M:%S"), "Zo\\u00eb \\u65e5\\u672c \\u2192")  # (its console takes any letter)
 if (home / "ends").exists(): os._exit(3)
 class Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -59,8 +59,13 @@ if not (home / "untied").exists(): threading.Thread(target=tied, daemon=True).st
 time.sleep(0.5)
 helper = multiprocessing.get_context("spawn").Process(target=print, args=("a helper ran",))  # (as a backtest's)
 helper.start(); helper.join(60); assert helper.exitcode is not None, "a helper process hung"
-class Server(http.server.HTTPServer): allow_reuse_address = os.name != "nt"
-Server(("127.0.0.1", int(os.environ["MIRAGE_PORT"])), Page).serve_forever()
+class Server(http.server.HTTPServer):
+    allow_reuse_address = os.name != "nt"
+    def server_bind(self):  # (http.server's asks for this computer's name: half a minute on GitHub's Macs)
+        socketserver.TCPServer.server_bind(self); self.server_name, self.server_port = self.server_address
+server = Server(("127.0.0.1", int(os.environ["MIRAGE_PORT"])), Page)
+print(time.strftime("%H:%M:%S"), "answering")
+server.serve_forever()
 """,
 }
 newest = "one"
@@ -112,11 +117,12 @@ def until(what: str, done: Callable[[], Any], seconds: float = 60) -> None:
             print(f"ok: {what} ({time.monotonic() - began:.0f}s)", flush=True)
             return
         time.sleep(0.1)
-    print(f"FAILED: {what}", flush=True)
+    print(f"FAILED: {what} ({time.strftime('%H:%M:%S')})", flush=True)
     for app in apps:
         print({k: v for k, v in app.view.items() if k != "key"}, app.details[-10:])
     log = mirage_app.home_of("researcher") / "mirage.log"
     print(log.read_text(encoding="utf-8", errors="replace")[-2000:] if log.exists() else "no console")
+    sys.stdout.flush()  # (os._exit doesn't)
     os._exit(1)
 
 
