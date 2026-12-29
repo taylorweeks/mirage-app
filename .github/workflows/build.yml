@@ -10,6 +10,11 @@ on:
   push:
     branches: [main, try]
   workflow_dispatch:
+    inputs:
+      windows_alone:
+        description: Release Windows without a Mac build
+        type: boolean
+        default: false
 permissions:
   contents: read # (only the release job may write: the builds run other people's code)
 concurrency:
@@ -99,6 +104,7 @@ jobs:
           path: dist/Mirage-Strategies.exe
   mac:
     needs: key
+    if: ${{ !inputs.windows_alone }} # (left out, it's as if no Mac came free: release.py mac)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

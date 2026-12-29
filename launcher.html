@@ -86,7 +86,7 @@ const SCREENS = {
       <p class="error" id="error">${esc(v.error)}</p>
     </form>
     <p class="foot"><button class="link" type="button" data-do="setup_screen">Set up a server</button></p>
-    ${v.newer ? '<p class="foot">A newer app is out. <button class="link" type="button" data-do="download_app">Download</button></p>' : ""}`,
+    ${v.newer ? '<p class="foot">A newer app is out. <button class="link" type="button" data-copy="releases">Copy its address</button></p>' : ""}`,
   updating: () => `
     <h1 class="alone">Updating…</h1>
     <div class="bar"><i></i></div>`,
@@ -106,7 +106,7 @@ const SCREENS = {
       <p class="status" id="status">${esc(v.status)}</p>
       <div class="bar ${v.state === "running" ? "done" : v.state === "stopped" ? "stopped" : ""}"><i></i></div>
       <div class="row">
-        ${v.state === "running" ? '<button class="primary" type="button" data-do="open_mirage">Open Mirage</button><button type="button" data-do="open_browser">Open in browser</button>' : ""}
+        ${v.state === "running" ? '<button class="primary" type="button" data-do="open_mirage">Open Mirage</button>' : ""}
         ${v.state === "stopped" ? '<button class="primary" type="button" data-do="start_again">Start again</button>' : ""}
         <button type="button" data-do="sign_out">Sign out</button>
       </div>
@@ -124,7 +124,7 @@ const SCREENS = {
       <div class="row">
         <button class="primary" type="submit"${v.busy ? " disabled" : ""}>${v.busy ? "Setting up…" : "Set up"}</button>
         <button type="button" data-do="sign_in_screen"${v.busy ? " disabled" : ""}>Back</button>
-        ${v.login ? '<button type="button" data-do="tailscale_login">Sign in to Tailscale</button>' : ""}
+        ${v.login ? '<button type="button" data-copy="login">Copy Tailscale's sign-in address</button>' : ""}
       </div>
       <p class="status" style="margin-top:14px" id="status">${esc(v.status)}</p>
       <p class="error">${esc(v.error)}</p>

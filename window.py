@@ -44,10 +44,8 @@ from mirage_app import (
     installed,
     misplaced,
     move_in,
-    opens,
     proves,
     read_key,
-    runs,
     server_name,
     set_up,
     settle,
@@ -73,10 +71,6 @@ CLOSE_SECONDS = 15.0  # telling the server the app has signed out is given up on
 DETAIL_LINES = 300  # the Details box keeps this many of the latest lines
 CLOSE_WORDS = {"global.quitConfirmation": "Close Mirage? It stops until you open the app again.",
                "global.quit": "Close"}  # fmt: skip
-# ...while a run trades Kalshi from this computer
-TRADES_WORDS = {"wet": "Close Mirage? Kalshi trading stops, and its orders come off.",
-                "dry": "Close Mirage? The dry run on Kalshi stops."}  # fmt: skip
-TRADES_SECONDS = 2.0  # whether one does is asked of Mirage this often
 
 
 class Left(Exception):
@@ -99,10 +93,9 @@ class App:
         self.closed = False
         self.drawn = threading.Event()  # its own screens have drawn, once
         self.newer = False  # a newer app is out that can't be put in place here
-        self.leaves = ""  # what closing leaves unsold, in words (says_as_it_closes)
-        self.trades = ""  # the run Mirage has going on this computer ("wet", "dry"), as last heard
         self.quits: Any = None  # (a Mac's watch for Quit, kept: close_as_it_quits)
         self.port = PORT  # Mirage's dashboard's, this time
+        self.window_pass = ""  # what lets this window in to it, new each start
         self.ending = threading.Lock()  # (one Mirage at a time: the next starts once the last has ended)
         self.placing = threading.Lock()  # (Mirage is never put in the window just as you sign out)
         self.running = threading.Lock()  # (and one start of it: a newer one waits for the last to let go)
@@ -159,7 +152,10 @@ class App:
         with self.lock:
             if seen == self.version:
                 return None
-            return {"version": self.version, "view": {**self.view, "details": self.details, "newer": self.newer}}
+            return {
+                "version": self.version,
+                "view": {**self.view, "details": self.details, "newer": self.newer, "releases": updates.RELEASES},
+            }
 
     def to_launcher(self, again: bool = False) -> None:
         """The app's own screens back in the window (Mirage restarting, stopped, or signed out). `again`: even when
@@ -171,7 +167,7 @@ class App:
     def to_dashboard(self) -> None:
         if self.window is not None:
             self.on_dashboard = True
-            self.window.load_url(self.dashboard())
+            self.window.load_url(f"{self.dashboard()}?pass={self.window_pass}")
 
     def dashboard(self) -> str:
         return f"http://127.0.0.1:{self.port}/"
@@ -212,7 +208,7 @@ class App:
                     self.signing = None
                     if found:
                         self.saved.set(**{k: found[k] for k in ("session", "name", "role", "expires")},
-                                       proves=proves(key), opens=opens(key))  # fmt: skip
+                                       proves=proves(key))  # fmt: skip
             if not waited:
                 if found:  # (given up on meanwhile: signed in to nothing)
                     sign_out(hub, found["session"])
@@ -247,9 +243,7 @@ class App:
         self.sign_in(key, code)
 
     def sign_out(self) -> None:
-        stops = {"wet": "Kalshi trading stops, its orders come off,", "dry": "The dry run on Kalshi stops,"}
-        if not self.ask(f"Sign out? {stops.get(self.trades, 'Mirage stops,')} and you'll need your key to sign in "
-                        f"again.{self.leaves}"):  # fmt: skip
+        if not self.ask("Sign out? Mirage stops, and you'll need your key to sign in again."):
             return
         with self.placing:
             self.showing += 1  # (what the stopping Mirage says from here on isn't for the sign-in screen)
@@ -332,7 +326,8 @@ class App:
                         if run != self.showing:
                             return
                         self.port = free_port()
-                        process = self.mirage = start(folder, version, self.saved, self.port)
+                        self.window_pass = secrets.token_urlsafe(32)
+                        process = self.mirage = start(folder, version, self.saved, self.port, self.window_pass)
                     began = time.monotonic()
                     answered = self.wait_for_it(process, version, run)
                     code = self.watch(process, run)
@@ -357,7 +352,7 @@ class App:
                     return
                 except Refused as exc:  # the hub turned the session down: sign in again
                     if run == self.showing:
-                        self.saved.set(session="", proves="", opens="")
+                        self.saved.set(session="", proves="")
                         self.sign_in_screen(error=f"Sign in again: {exc}")
                         self.end_mirage()
                         self.turn.let_go()
@@ -392,13 +387,8 @@ class App:
         """How Mirage ended, once it has. The server is asked now and then whether this sign-in is still good: when an
         admin has ended it, Refused."""
         while True:
-            until = time.monotonic() + SIGNED_IN_SECONDS
-            while time.monotonic() < until:
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    code = process.wait(TRADES_SECONDS)
-                    self.says_as_it_closes("")
-                    return code
-                self.says_as_it_closes(*runs(self.port))
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                return process.wait(SIGNED_IN_SECONDS)
             for again in (True, False):  # (asked twice: one odd answer signs no one out)
                 try:
                     call(f"{self.saved.get('hub')}/hub/me", session=self.saved.get("session"))
@@ -412,17 +402,6 @@ class App:
                 except (ValueError, ConnectionError):  # (out of reach: asked again later)
                     break
 
-    def says_as_it_closes(self, trades: str, exits: int = 0) -> None:
-        """The window asks before it closes; what it says then goes by whether a run trades here (`trades`), and
-        whether it leaves positions nobody then sells as planned (`exits` of them)."""
-        self.trades = trades
-        self.leaves = "" if not exits else (" " + ("1 open position" if exits == 1 else f"{exits} open positions")
-                                            + " won't be sold as planned: held to settlement.")  # fmt: skip
-        words = getattr(self.window, "localization", None)
-        if isinstance(words, dict):
-            usual = CLOSE_WORDS["global.quitConfirmation"]
-            words["global.quitConfirmation"] = TRADES_WORDS.get(trades, usual) + self.leaves
-
     def end_mirage(self) -> None:
         """The running Mirage (and an install under way) stopped and waited on (end). Never from the window's own
         thread while the window is shown: it would freeze while Mirage saves what it has."""
@@ -431,7 +410,7 @@ class App:
             process = self.mirage
             if process is None or process.poll() is not None:
                 return
-            end(process, trading=bool(self.trades))
+            end(process)
 
     # setting a server up ---------------------------------------------------------------------------------------
 
@@ -468,7 +447,6 @@ class App:
                 self.detail(text)
             elif kind == "setup-login":
                 self.change(login=text)
-                webbrowser.open(text)
             else:
                 self.detail(text)
 
@@ -573,9 +551,6 @@ class Api:
     def open_mirage(self) -> None:
         self._app.to_dashboard()
 
-    def open_browser(self) -> None:
-        webbrowser.open(self._app.dashboard())
-
     def setup_screen(self, _key: str = "") -> None:
         self._app.setup_screen()
 
@@ -587,13 +562,6 @@ class Api:
 
     def new_admin(self) -> None:
         self._app.new_admin()
-
-    def download_app(self) -> None:
-        webbrowser.open(updates.RELEASES)
-
-    def tailscale_login(self) -> None:
-        if login := self._app.view.get("login"):
-            webbrowser.open(str(login))
 
     def copy(self, text: str) -> None:
         copy(str(text))
@@ -633,7 +601,10 @@ def open_window(app: App, **options: Any) -> Any:
 
 
 def menu(app: App) -> list[Menu]:
-    """The window's Mirage menu: back to the app's own screen, Mirage in your browser, reload, sign out."""
+    """A Mac's Mirage menu, in the bar at its top: back to the app's own screen, reload, sign out. On Windows it's a
+    white strip across the window: so there's none (closing the app signs out)."""
+    if sys.platform == "win32":
+        return []
 
     def reload() -> None:
         if app.on_dashboard:
@@ -644,14 +615,18 @@ def menu(app: App) -> list[Menu]:
     def status() -> None:
         app.to_launcher(again=True)
 
-    return [Menu(APP, [MenuAction("App status", status), MenuAction("Reload", reload),
-                       MenuAction("Open in browser", lambda: webbrowser.open(app.dashboard())), MenuSeparator(),
+    return [Menu(APP, [MenuAction("App status", status), MenuAction("Reload", reload), MenuSeparator(),
                        MenuAction("Sign out", app.sign_out)])]  # fmt: skip
 
 
 def gui() -> Any:
     """Windows: Edge's web view (WebView2) and nothing else (the old Internet Explorer one can't show Mirage)."""
     return "edgechromium" if sys.platform == "win32" else None
+
+
+def opens_nothing(url: str, new: int = 0, autoraise: bool = True) -> bool:
+    """In webbrowser.open's place: no browser is ever opened."""
+    return False
 
 
 OPENS_SECONDS = 45.0  # the window not shown this long after opening the app: said, never left running unseen
@@ -663,7 +638,9 @@ def run_window(app: App, storage: Path, work: Callable[[], None] | None = None, 
     """The window, until it's closed (the build's own check opens this very one: self_test). `quiet`: not opening is
     said by how the program ends alone."""
     webview.settings["ALLOW_DOWNLOADS"] = True  # (reports, results, backups: each to where you choose)
-    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True  # (an exchange's page opens in your browser)
+    # Nothing leaves this window: what would open another (a middle click, say), pywebview hands to the browser
+    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True  # (or it would take the place of Mirage in this one)
+    webbrowser.open = opens_nothing
     storage.mkdir(parents=True, exist_ok=True)
     shown = threading.Event()
     app.window.events.shown += lambda: shown.set()
@@ -684,7 +661,8 @@ def run_window(app: App, storage: Path, work: Callable[[], None] | None = None, 
 LOG = "app.log"  # what went wrong in the app itself, in its folder (Mirage's own console: home/mirage.log)
 
 
-SECRETS = re.compile(r"mirage1\.[\w-]+|\b[A-Z2-7]{32}\b")  # a key, and an authenticator app's secret
+# a key, an authenticator app's secret, the window's pass
+SECRETS = re.compile(r"mirage1\.[\w-]+|\b[A-Z2-7]{32}\b|(?<=\?pass=)[\w-]+")
 
 
 class Log(io.TextIOWrapper):
@@ -696,21 +674,20 @@ class Log(io.TextIOWrapper):
 
 
 def keep_log() -> None:
-    """What the app prints, its errors above all, kept in LOG: built for Windows it has nowhere to print to."""
-    if getattr(sys, "frozen", False) and sys.stderr is None:
+    """What the app prints, its errors above all, kept in LOG: built for Windows it has nowhere to print to
+    (or, started by another program, somewhere of that one's, which may not take what's printed)."""
+    if getattr(sys, "frozen", False) and (sys.platform == "win32" or sys.stderr is None):
         mode = "ab" if {updates.UPDATE, updates.AS_IS} & set(sys.argv) else "wb"  # (one opening, in a few steps)
         with contextlib.suppress(OSError):
             sys.stdout = sys.stderr = Log((base() / LOG).open(mode), encoding="utf-8", line_buffering=True)
 
 
 def keep_current(app: App) -> None:
-    """Newer builds of the app downloaded as they come out, for its next opening (updates.py): never while a run trades,
-    whose orders need the connection. What goes wrong is no one's to fix: asked again later."""
+    """Newer builds of the app downloaded as they come out, for its next opening (updates.py). What goes wrong is no
+    one's to fix: asked again later."""
     while not app.closed:
-        while app.trades:
-            time.sleep(30)
         try:
-            app.newer = updates.look(lambda: not app.closed and not app.trades)
+            app.newer = updates.look(lambda: not app.closed)
             app.change()
         except InterruptedError:
             continue
@@ -844,7 +821,6 @@ def missing(exc: Exception) -> None:
         return
     tell(f"Mirage couldn't open its window ({exc}). Install Microsoft Edge WebView2 from "
          "go.microsoft.com/fwlink/p/?LinkId=2124703, then open Mirage again.")  # fmt: skip
-    webbrowser.open("https://go.microsoft.com/fwlink/p/?LinkId=2124703")
 
 
 # self_test's page asking for the app's functions as pywebview's own code does, whatever names it was given: what each
@@ -875,8 +851,14 @@ def self_test(out: Path) -> int:
 
     class Page(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
-            body = b"<!doctype html><title>t</title><a id=d href=/f.txt download>f</a>"
+            # (let in as Mirage does it, server.py: a pass in the address for a cookie, and nothing without that)
+            body, cookie = b"<!doctype html><title>t</title>refused", self.headers.get("Cookie") or ""
             self.send_response(200)
+            if self.path == "/?pass=right":
+                body = b'<!doctype html><meta http-equiv="refresh" content="0;url=/">'
+                self.send_header("Set-Cookie", "mirage_window=in; HttpOnly; Path=/; SameSite=strict")
+            elif "mirage_window=in" in cookie:
+                body = b"<!doctype html><title>t</title><a id=d href=/f.txt download>f</a>"
             self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -892,7 +874,7 @@ def self_test(out: Path) -> int:
     app.drawn, app.newer = threading.Event(), False
     app.view = {"screen": "sign-in", "key": "the-saved-key", "error": ""}
     window = open_window(app, **LOOKS)
-    page = f"http://127.0.0.1:{server.server_address[1]}/"
+    page = f"http://127.0.0.1:{server.server_address[1]}/?pass=right"
 
     def wait(script: str, seconds: float = 30) -> Any:
         end = time.time() + seconds

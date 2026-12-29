@@ -22,8 +22,8 @@ and put in place the next time you open it. One that doesn't open is dropped, an
 The first time, the app shows your server's name and asks if it's yours: Mirage installs from that server.
 
 The first start installs Mirage (a few minutes). After that Mirage opens right in the app's window in seconds, and
-installs each update by itself. Closing the window stops Mirage. The **Mirage Strategies** menu has App status,
-Reload, Open in browser and Sign out.
+installs each update by itself. Closing the window stops Mirage. On a Mac the **Mirage Strategies** menu
+has App status, Reload and Sign out. Nothing in the app ever opens a browser.
 
 Admins with a new server: **Set up a server** on the sign-in screen (server address, and the key file AWS gave you).
 

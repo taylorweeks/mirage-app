@@ -124,6 +124,11 @@ def end() -> None:
     time.sleep(2)
 
 
+def show_logs() -> None:
+    for log in (updates.base() / "app.log", updates.folder() / "started.log"):
+        print(log.name, log.read_text(encoding="utf-8", errors="replace")[-3000:] if log.exists() else "isn't there")
+
+
 def until(what: str, done: Callable[[], Any], seconds: float = 90) -> None:
     began = time.monotonic()
     while time.monotonic() - began < seconds:
@@ -140,8 +145,7 @@ def until(what: str, done: Callable[[], Any], seconds: float = 90) -> None:
                           "$($_.CommandLine)\" }"))  # fmt: skip
     else:
         print(subprocess.run(["pgrep", "-fl", updates.APP], capture_output=True, text=True).stdout)
-    for log in (updates.base() / "app.log", updates.folder() / "started.log"):
-        print(log.name, log.read_text(encoding="utf-8", errors="replace")[-3000:] if log.exists() else "isn't there")
+    show_logs()
     sys.stdout.flush()  # (os._exit doesn't)
     end()
     os._exit(1)
@@ -250,7 +254,7 @@ def main() -> None:
             print(f"held, and started at {time.strftime('%H:%M:%S')}", flush=True)
             start()
             until("the app held by another program: the old build opens", lambda: is_build(1) and shows(place), 180)
-        print((updates.base() / "app.log").read_text(encoding="utf-8", errors="replace")[-2000:], flush=True)
+        show_logs()
         end()
     for seconds in (3.0, 9.0):  # (a power cut, or two)
         start()
