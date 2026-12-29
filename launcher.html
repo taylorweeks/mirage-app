@@ -124,7 +124,7 @@ const SCREENS = {
       <div class="row">
         <button class="primary" type="submit"${v.busy ? " disabled" : ""}>${v.busy ? "Setting up…" : "Set up"}</button>
         <button type="button" data-do="sign_in_screen"${v.busy ? " disabled" : ""}>Back</button>
-        ${v.login ? '<button type="button" data-copy="login">Copy Tailscale's sign-in address</button>' : ""}
+        ${v.login ? '<button type="button" data-copy="login">Copy the Tailscale address</button>' : ""}
       </div>
       <p class="status" style="margin-top:14px" id="status">${esc(v.status)}</p>
       <p class="error">${esc(v.error)}</p>
