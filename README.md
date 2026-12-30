@@ -2,6 +2,8 @@
 
 Download, open, paste your key. That's all.
 
+## Download
+
 | Computer | Download |
 |---|---|
 | Windows | [Mirage-Strategies.exe](../../releases/latest/download/Mirage-Strategies.exe) |
